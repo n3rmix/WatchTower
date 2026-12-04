@@ -5,6 +5,8 @@ import axios from "axios";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
+const PHOSPHORS = ["orange", "amber", "green"];
+
 /** Format an ISO string or Date as "DD MMM YYYY HH:MM UTC" */
 function formatTimestamp(ts) {
   if (!ts) return "—";
@@ -32,6 +34,19 @@ function fmtCountdown(secs) {
 const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => {
   const [internal, setInternal] = useState({ fetchedAt: null, sources: [], nextFetchTime: null });
   const [countdown, setCountdown] = useState(null);
+  const [phosphor, setPhosphor] = useState(() => {
+    if (typeof document === "undefined") return "orange";
+    return document.documentElement.getAttribute("data-phosphor") || "orange";
+  });
+
+  // Paint the tube: cycles orange -> amber -> green
+  useEffect(() => {
+    document.documentElement.setAttribute("data-phosphor", phosphor);
+  }, [phosphor]);
+
+  const cyclePhosphor = () => {
+    setPhosphor((prev) => PHOSPHORS[(PHOSPHORS.indexOf(prev) + 1) % PHOSPHORS.length]);
+  };
 
   // Self-fetch /api/last-update on mount and every hour
   useEffect(() => {
@@ -77,86 +92,113 @@ const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => 
   const stale = isStale(resolvedFetch);
 
   return (
-    <header className="border-b border-zinc-800 bg-zinc-950/50 backdrop-blur-sm sticky top-0 z-50" data-testid="dashboard-header">
-      <div className="container mx-auto px-4 py-4">
-        <div className="flex items-center justify-between">
-          {/* Left: Logo + title */}
-          <div className="flex items-center gap-4">
-            <Globe className="w-8 h-8 text-red-500" />
-            <div>
-              <h1 className="text-2xl md:text-3xl font-bold uppercase tracking-tight heading-tactical" data-testid="app-title">
-                Project WATCHTOWER
-              </h1>
-              <p className="text-xs text-zinc-500 font-mono uppercase tracking-wider">Global Conflict Monitoring</p>
-              <p className="text-xs text-zinc-600 font-mono mt-0.5">
-                Data courtesy of{" "}
-                <a
-                  href="https://ucdp.uu.se"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-zinc-400 hover:text-red-400 underline underline-offset-2 transition-colors"
-                >
-                  UCDP
-                </a>
-                {" "}— thank you for freely providing access.
-              </p>
-              <p className="text-xs text-zinc-600 font-mono mt-0.5">
-                Built by{" "}
-                <a
-                  href="https://www.cybrain.tech/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-zinc-400 hover:text-red-400 underline underline-offset-2 transition-colors"
-                >
-                  cybrain.tech
-                </a>
-              </p>
-            </div>
+    <header className="border-b-2 border-ph px-4 py-3 sm:px-6" data-testid="dashboard-header">
+      <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+        {/* Left: logo + title */}
+        <div className="flex items-start gap-3 min-w-0">
+          <Globe className="mt-1 h-7 w-7 shrink-0 text-ph" strokeWidth={1.5} />
+          <div className="min-w-0">
+            <p className="text-micro uppercase tracking-[0.18em] text-ph-dim">
+              [↗ Watchtower / in communication]
+            </p>
+            <h1
+              className="text-title uppercase leading-none phosphor"
+              data-testid="app-title"
+            >
+              Project Watchtower
+            </h1>
+            <p className="text-micro uppercase tracking-[0.18em] text-ph-dim">
+              Global conflict monitoring
+            </p>
+            <p className="text-micro leading-tight text-ph-dim">
+              Data courtesy of{" "}
+              <a
+                href="https://ucdp.uu.se"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="term-link"
+              >
+                UCDP
+              </a>
+              {" "}— thank you for freely providing access.
+            </p>
+            <p className="text-micro leading-tight text-ph-dim">
+              Built by{" "}
+              <a
+                href="https://www.cybrain.tech/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="term-link"
+              >
+                cybrain.tech
+              </a>
+            </p>
           </div>
+        </div>
 
-
-          {/* Right: timestamps + buttons */}
-          <div className="flex items-center gap-3">
-            {/* Timestamp block — hidden on very small screens */}
-            <div className="hidden sm:block text-right space-y-0.5 border-r border-zinc-800 pr-3 mr-1">
-              <div data-testid="source-last-update">
-                <p className="text-xs text-zinc-500 uppercase tracking-wider font-mono flex items-center justify-end gap-1">
-                  <Database className="w-3 h-3" />
-                  Sources updated
-                </p>
-                <p className="text-xs text-zinc-300 font-mono font-semibold" data-testid="source-update-time">
-                  {formatTimestamp(resolvedFetch)}
-                </p>
-                {resolvedSources.length > 0 && (
-                  <p className="text-xs text-zinc-600 font-mono">
-                    {resolvedSources.join(" · ")}
-                  </p>
-                )}
-                {resolvedCountdown != null && (
-                  <p className="text-xs text-zinc-600 font-mono">
-                    next in {fmtCountdown(resolvedCountdown)}
-                  </p>
-                )}
-              </div>
-
-              {/* Stale-data warning */}
-              {resolvedFetch && stale && (
-                <p className="flex items-center justify-end gap-1 text-xs font-mono text-amber-500 bg-amber-950/30 border border-amber-800/40 px-2 py-0.5 rounded-sm mt-1" data-testid="stale-warning">
-                  <AlertTriangle className="w-3 h-3" />
-                  Data may be stale
-                </p>
-              )}
-            </div>
-
+        {/* Right: timestamps + keys */}
+        <div className="flex flex-col items-end gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-micro uppercase tracking-[0.18em] text-ph-dim">Color</span>
+            <button
+              type="button"
+              className="keycap"
+              onClick={cyclePhosphor}
+              title={`Phosphor: ${phosphor} — click to cycle`}
+              aria-label={`Phosphor colour ${phosphor}, click to cycle`}
+            >
+              [C] {phosphor}
+            </button>
             <Button
               onClick={onRefresh}
               variant="secondary"
               size="sm"
-              className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-mono text-xs px-3 py-1 rounded-sm border border-zinc-700"
+              className="keycap border-2 border-ph bg-transparent text-ph hover:bg-ph hover:text-[var(--ph-ink)] rounded-chip"
               data-testid="refresh-btn"
+              aria-label="Refresh data"
             >
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} />
+              <span className="text-micro">[R]</span>
             </Button>
+          </div>
+
+          {/* Timestamp block */}
+          <div
+            className="hidden min-w-[240px] border-2 border-ph-faint px-3 py-2 sm:block"
+            data-testid="source-last-update"
+          >
+            <div className="flex items-baseline gap-2 text-micro uppercase tracking-[0.08em] text-ph-dim">
+              <Database className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+              <span>Sources updated</span>
+              <span className="leader-dots" />
+            </div>
+            <p
+              className="text-body leading-none text-ph"
+              data-testid="source-update-time"
+            >
+              {formatTimestamp(resolvedFetch)}
+            </p>
+            {resolvedSources.length > 0 && (
+              <p className="text-micro uppercase tracking-[0.08em] text-ph-dim">
+                {resolvedSources.join(" · ")}
+              </p>
+            )}
+            {resolvedCountdown != null && (
+              <p className="text-micro uppercase tracking-[0.08em] text-ph-dim">
+                Next in {fmtCountdown(resolvedCountdown)}
+                <span className="blink">▊</span>
+              </p>
+            )}
+
+            {resolvedFetch && stale && (
+              <p
+                className="mt-1 flex items-center gap-1 border border-ph px-1 text-micro uppercase tracking-[0.08em]"
+                data-testid="stale-warning"
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={2} />
+                Data may be stale
+              </p>
+            )}
           </div>
         </div>
       </div>
