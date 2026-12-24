@@ -1,10 +1,6 @@
 import { Globe, RefreshCw, Database, AlertTriangle } from "lucide-react";
 import { Button } from "./ui/button";
 import React, { useState, useEffect } from "react";
-import axios from "axios";
-
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
-
 const PHOSPHORS = ["orange", "amber", "green"];
 
 /** Format an ISO string or Date as "DD MMM YYYY HH:MM UTC" */
@@ -15,14 +11,6 @@ function formatTimestamp(ts) {
   return d.toUTCString().replace(/:\d{2} GMT$/, " UTC");
 }
 
-/** Returns true if the timestamp is more than 2 hours old (or missing). */
-function isStale(ts) {
-  if (!ts) return false;
-  const d = new Date(ts);
-  if (isNaN(d.getTime())) return false;
-  return Date.now() - d.getTime() > 2 * 60 * 60 * 1000;
-}
-
 /** Format seconds as MM:SS */
 function fmtCountdown(secs) {
   if (secs <= 0) return "now";
@@ -31,9 +19,12 @@ function fmtCountdown(secs) {
   return `${m}m ${String(s).padStart(2, "0")}s`;
 }
 
-const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => {
-  const [internal, setInternal] = useState({ fetchedAt: null, sources: [], nextFetchTime: null });
-  const [countdown, setCountdown] = useState(null);
+const Header = ({ snapshot, now, onRefresh, busy }) => {
+  const resolvedFetch = snapshot?.fetched_at;
+  const resolvedSources = snapshot?.sources || [];
+  const resolvedCountdown = snapshot?.attempted_at
+    ? Math.max(0, Math.ceil((Date.parse(snapshot.attempted_at) + 3600000 - now) / 1000)) : null;
+  const stale = !resolvedSources.length || now - Date.parse(resolvedFetch) > 7200000;
   const [phosphor, setPhosphor] = useState(() => {
     if (typeof document === "undefined") return "orange";
     return document.documentElement.getAttribute("data-phosphor") || "orange";
@@ -47,49 +38,6 @@ const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => 
   const cyclePhosphor = () => {
     setPhosphor((prev) => PHOSPHORS[(PHOSPHORS.indexOf(prev) + 1) % PHOSPHORS.length]);
   };
-
-  // Self-fetch /api/last-update on mount and every hour
-  useEffect(() => {
-    const load = async () => {
-      try {
-        const res = await axios.get(`${BACKEND_URL}/api/last-update`);
-        const d = res.data;
-        const fetchedAt = d.fetched_at ? new Date(d.fetched_at) : null;
-        const nextFetchTime = fetchedAt ? new Date(fetchedAt.getTime() + 60 * 60 * 1000) : null;
-        setInternal({
-          fetchedAt,
-          sources: d.sources || [],
-          nextFetchTime,
-        });
-      } catch {
-        // non-fatal
-      }
-    };
-    load();
-    const id = setInterval(load, 3_600_000);
-    return () => clearInterval(id);
-  }, []);
-
-  // Live countdown ticker
-  useEffect(() => {
-    const tick = () => {
-      const target = internal.nextFetchTime;
-      if (!target) { setCountdown(null); return; }
-      const secs = Math.max(0, Math.round((target - Date.now()) / 1000));
-      setCountdown(secs);
-    };
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [internal.nextFetchTime]);
-
-  // Prefer passed props (Dashboard), fall back to self-fetched data
-  const resolvedFetch = dataLastFetch ?? internal.fetchedAt;
-  const resolvedSources = sourcesUsed.length > 0 ? sourcesUsed : internal.sources;
-  // nextFetchIn prop is in minutes; convert to seconds for display
-  const resolvedCountdown = nextFetchIn != null ? nextFetchIn * 60 : countdown;
-
-  const stale = isStale(resolvedFetch);
 
   return (
     <header className="border-b-2 border-ph px-4 py-3 sm:px-6" data-testid="dashboard-header">
@@ -151,6 +99,7 @@ const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => 
             </button>
             <Button
               onClick={onRefresh}
+              disabled={busy}
               variant="secondary"
               size="sm"
               className="keycap border-2 border-ph bg-transparent text-ph hover:bg-ph hover:text-[var(--ph-ink)] rounded-chip"
@@ -169,7 +118,7 @@ const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => 
           >
             <div className="flex items-baseline gap-2 text-micro uppercase tracking-[0.08em] text-ph-dim">
               <Database className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
-              <span>Sources updated</span>
+              <span>Last successful retrieval</span>
               <span className="leader-dots" />
             </div>
             <p
@@ -185,7 +134,7 @@ const Header = ({ dataLastFetch, sourcesUsed = [], nextFetchIn, onRefresh }) => 
             )}
             {resolvedCountdown != null && (
               <p className="text-micro uppercase tracking-[0.08em] text-ph-dim">
-                Next in {fmtCountdown(resolvedCountdown)}
+                Next check in {fmtCountdown(resolvedCountdown)}
                 <span className="blink">▊</span>
               </p>
             )}

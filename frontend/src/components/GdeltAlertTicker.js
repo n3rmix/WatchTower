@@ -3,7 +3,7 @@ import axios from "axios";
 import Marquee from "react-fast-marquee";
 import { AlertTriangle, Radio, ExternalLink } from "lucide-react";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
 const REFRESH_MS = 15 * 60 * 1000; // 15 minutes — matches backend cache TTL
 
 /**

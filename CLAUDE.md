@@ -20,7 +20,7 @@
 ```
 WatchTower/
 ├── backend/
-│   ├── server.py              # SINGLE-FILE backend — all routes, scheduler, scrapers
+│   ├── server.py              # Routes, scheduler, news and analytics
 │   ├── requirements.txt
 │   ├── .env                   # Local secrets (never commit)
 │   └── venv/                  # Python virtual environment (gitignored)
@@ -52,7 +52,7 @@ WatchTower/
 └── .gitignore
 ```
 
-**Critical architecture note:** The entire backend is **one file** (`backend/server.py`). All FastAPI routes, APScheduler setup, MongoDB operations, UCDP/ACLED/OHCHR/OCHA fetch logic, RSS parsing, and baseline conflict data live there. When working on the backend, this is always the file.
+**Casualty modules:** See `backend/baselines.py` for configuration, `casualty_sources.py` for collection, `snapshots.py` for persistence and source selection, and `frontend/src/lib/projections.js` for modelling.
 
 ---
 
@@ -125,29 +125,9 @@ REACT_APP_BACKEND_URL=http://localhost:8001
 
 ### Collections in `conflict_tracker`
 
-**`conflicts`** — Full dataset (ACLED → UCDP priority). Used by detail table and stat cards.
-```json
-{
-  "id": "uuid-string",
-  "country": "Ukraine",
-  "region": "Eastern Europe",
-  "total_deaths": 185000,
-  "civilian_deaths": 12500,
-  "military_deaths": 172500,
-  "children_deaths": 580,
-  "description": "...",
-  "countries_involved": ["Ukraine", "Russia"],
-  "parties_involved": ["Ukrainian Armed Forces", "Russian Armed Forces"],
-  "data_sources": ["UCDP GED", "OHCHR", "UN OCHA"],
-  "status": "active"
-}
-```
+**system_metadata**: The document with ID `casualties-v1` stores both main and restricted chart records with independent freshness metadata. Legacy conflict collections are untouched. See README for nullable fields and source priorities.
 
-**`chart_conflicts`** — UCDP + OHCHR/OCHA only. Used exclusively by the Casualty Breakdown pie chart and Deaths by Country bar chart. Never mix this with ACLED data.
-
-**`news_articles`** — ~60 RSS articles, refreshed hourly.
-
-**`system_metadata`** — Single document storing last fetch timestamp, active sources array, chart sources array, and `next_fetch_in_minutes`.
+**news_articles**: RSS headlines, separate from casualty records.
 
 ---
 
@@ -185,14 +165,10 @@ Startup / Hourly Scheduler (APScheduler)
   ├─ OCHA oPt scrape       → Gaza total death count (BeautifulSoup4)
   └─ RSS feeds (12 sources)→ ~60 news articles (Feedparser)
         │
-        ├─ Build `conflicts`       → ACLED priority, UCDP fallback → write to MongoDB
-        ├─ Build `chart_conflicts` → UCDP + OHCHR/OCHA only → write to MongoDB
-        ├─ Scale civilian/military/children proportionally from live totals
-        ├─ Write timestamp + sources to `system_metadata`
-        └─ Rebuild treemap cache (UCDP battledeaths/25.1, all years, in-memory)
+        ├─ Build main and restricted chart views; never scale subgroups from totals
+        └─ Atomically replace casualties-v1 in system_metadata
 
-Frontend polling (every 5 min on Dashboard):
-  GET /api/conflicts, /chart-conflicts, /stats, /chart-stats, /news, /last-update
+Counter polls /api/counter-conflicts every minute. Retrieved references never override model baselines.
 
 Human Cost page (on mount):
   GET /api/treemap → served from in-memory cache; first cold request triggers live fetch
@@ -244,17 +220,8 @@ Charts must always display source attribution pills (`UCDP · OHCHR/OCHA`) direc
 
 ## Backend Conventions
 
-### Single-file structure (`server.py`)
-Key sections in order:
-1. Imports + env loading
-2. FastAPI app init + CORS config
-3. MongoDB client (Motor async)
-4. `BASELINE_CONFLICTS` dict — hardcoded fallback data, keyed by country name
-5. `RSS_FEEDS` list — all 12+ feed URLs
-6. Fetch functions: `fetch_ucdp_data()`, `fetch_acled_data()`, `scrape_ohchr_*()`, `scrape_oaca_*()`
-7. Scheduler setup (APScheduler) + `refresh_all_data()` orchestrator
-8. FastAPI route handlers
-9. Startup event (triggers initial fetch)
+### Backend structure
+Run server.py from backend/. Keep casualty collection, baselines and snapshot policy in the separate modules above.
 
 ### UCDP authentication
 UCDP requires an access token since Feb 2026. Pass as header:
@@ -264,11 +231,11 @@ headers = {"x-ucdp-access-token": os.getenv("UCDP_API_KEY")}
 HTTP 401/403 from UCDP means the token is missing or expired. Check logs: `UCDP returned HTTP 401 for <country>`.
 
 ### Fallback behavior
-If all live sources fail, `BASELINE_CONFLICTS` hardcoded figures are used. These are historically sourced values — not invented numbers. The fallback must always be preserved; never delete it.
+Preserve last successful observations as stale. Only the main view uses static baselines when no prior observation exists.
 
 ### Source priority rule (enforced in code)
 ```
-conflicts collection:   ACLED data (if available) > UCDP data
+main snapshot:   ACLED data (if available) > UCDP data
 chart_conflicts:        UCDP + OHCHR/OCHA ONLY — ACLED never enters here
 ```
 
@@ -297,7 +264,7 @@ tail -f logs/frontend.log
 ```
 
 ### Hot reload
-- **Backend:** `--reload` flag restarts on file save (single file: `server.py`)
+- **Backend:** `--reload` flag restarts on file save (backend modules)
 - **Frontend:** CRA dev server auto-refreshes on save
 
 ### Verify data is live
@@ -311,8 +278,7 @@ curl -X POST http://localhost:8001/api/refresh  # force immediate re-fetch
 ```bash
 # Use your Atlas connection string from backend/.env
 mongosh "mongodb+srv://<username>:<password>@cluster0.xxxxx.mongodb.net/conflict_tracker"
-db.conflicts.countDocuments()        # → 9
-db.chart_conflicts.countDocuments()  # → 9
+db.system_metadata.findOne({_id:"casualties-v1"}, {attempted_at:1, sources:1})
 db.news_articles.countDocuments()    # → ~60
 db.system_metadata.findOne()         # → fetch timestamp, sources
 ```
@@ -327,9 +293,9 @@ db.system_metadata.findOne()         # → fetch timestamp, sources
 
 | Task | File | Function/Section |
 |---|---|---|
-| Add/edit conflict baseline fallback data | `backend/server.py` | `BASELINE_CONFLICTS` dict |
-| Change UCDP fetch logic / pagination | `backend/server.py` | `fetch_ucdp_data()` |
-| Change OHCHR scraping | `backend/server.py` | `scrape_ohchr_*()` |
+| Add/edit conflict baseline fallback data | `backend/baselines.py` | `BASELINE_CONFLICTS` dict |
+| Change UCDP fetch logic / pagination | `backend/casualty_sources.py` | `fetch_ucdp_data()` |
+| Change OHCHR scraping | `backend/casualty_sources.py` | `scrape_ohchr_*()` |
 | Add/remove RSS feed sources | `backend/server.py` | `RSS_FEEDS` list |
 | Change data refresh interval | `backend/server.py` | APScheduler `IntervalTrigger` |
 | Dashboard layout (stat cards, charts) | `frontend/src/pages/Dashboard.js` | — |
@@ -353,7 +319,7 @@ db.system_metadata.findOne()         # → fetch timestamp, sources
 
 4. **Civilian/military/children figures are proportionally scaled.** UCDP reports total deaths; civilian/military/children breakdowns are derived by applying historical proportions from the `BASELINE_CONFLICTS` ratios to the live totals. They are estimates, not independently sourced.
 
-5. **OCHA oPt scraping is fragile.** The UN OCHA Gaza page structure changes periodically. If Gaza figures stop updating, the OCHA scraper is the first suspect. Check `scrape_oaca_*()` in `server.py`.
+5. **OCHA oPt scraping is fragile.** The UN OCHA Gaza page structure changes periodically. If Gaza figures stop updating, the OCHA scraper is the first suspect. Check `scrape_ocha_*()` in `casualty_sources.py`.
 
 6. **`REACT_APP_` prefix is mandatory.** CRA convention — env vars without this prefix are invisible to the frontend bundle. Adding new config to `frontend/.env`? Prefix it.
 

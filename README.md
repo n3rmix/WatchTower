@@ -2,9 +2,9 @@
 
 <div align="center">
 
-**Real-Time Global Conflict Death Counter**
+**Global Conflict Death Projections**
 
-A data-driven platform tracking ongoing global conflict death tolls in real time, interpolated from verified international sources.
+A dashboard for comparing conflict death projections with separately retrieved country references.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -16,19 +16,19 @@ A data-driven platform tracking ongoing global conflict death tolls in real time
 
 ## Overview
 
-WatchTower is a real-time conflict death counter that aggregates casualty data from credible international sources and projects live estimates forward using conflict-specific daily death rates. It tracks 14 conflicts — active and recently concluded — giving an honest, continuously updated picture of the human cost of war.
+WatchTower projects deaths across 14 tracked conflicts using fixed daily rates. These are scenarios, not verified death counts or documented minimums. The model does not estimate a statistical confidence interval.
 
-**Total Tracked:** 14 conflicts | Live estimates interpolated from verified baselines | Data from UCDP · ACLED · UN OHCHR · OCHA — refreshed every hour
+Each total is the sum of individual baselines plus elapsed days times the configured rate, rounded down per conflict. Child projections use their own baselines and rates. Year-to-date projections start on January 1 UTC or the conflict start date, whichever is later. A zero daily rate contributes nothing to the year-to-date model, even if deaths occurred earlier this year.
 
----
+Country references can cover different events, periods and definitions. They never reset the model. The original baselines, links and rates in [baselines.py](backend/baselines.py) have not been independently verified. Review them before publication.
 
 ## Features
 
-### Live Death Counter
+### Projection counter
 
 - **Real-time hero counter** — total estimated deaths across all tracked conflicts, animated to the second using per-conflict daily death rates
 - **Children counter** — running estimate of child deaths across all conflicts, sourced from UNICEF, Save the Children, and conflict-specific monitors
-- **Stat pills** — Deaths in 2026 (YTD), active conflicts, global deaths per day
+- **Stat pills** — Projected deaths this year (UTC), active conflicts, global deaths per day
 - **Rate indicators** — deaths per hour and deaths per minute
 
 ### GDELT Alert Ticker
@@ -39,7 +39,7 @@ WatchTower is a real-time conflict death counter that aggregates casualty data f
 ### Children Breakdown
 
 - Per-conflict child death estimates with horizontal bar chart scaled to the highest-casualty conflict
-- Child daily rate used to interpolate forward from the verified baseline figure
+- Child daily rate applied to the dated child baseline
 
 ### Conflict Grid
 
@@ -48,14 +48,14 @@ WatchTower is a real-time conflict death counter that aggregates casualty data f
 
 ### Source Transparency
 
-- Header shows "Sources updated" timestamp (UTC), active data source names, and a live countdown to the next hourly fetch
-- Amber "Data may be stale" badge when last fetch is >2 hours old
-- Every conflict card links directly to its primary source
+- Header shows the last successful retrieval (UTC), latest sources and an approximate countdown
+- Individual references are marked stale after a missed refresh or two hours without retrieval
+- Cards link to the configured baseline references
 
 ### Hourly Live Data Refresh
 
 - Casualty figures pulled from primary sources every hour via APScheduler
-- API figures override hardcoded baselines only when the API value is higher — prevents regression when methodologies differ (e.g. Sudan: API 70 k vs counter 150 k)
+- New references may revise earlier values down as well as up
 - Manual refresh available via the header button
 
 ---
@@ -79,7 +79,7 @@ WatchTower is a real-time conflict death counter that aggregates casualty data f
 | Twelve-Day War (Iran–Israel) | Middle East | Ended |
 | Iran — Protest Crackdown | Middle East | Ended |
 
-*Baselines anchored April 1, 2026. Live totals interpolated forward using per-conflict daily death rates.*
+*Baselines anchored April 1, 2026. Totals projected forward using per-conflict daily death rates.*
 
 ---
 
@@ -89,15 +89,15 @@ WatchTower is a real-time conflict death counter that aggregates casualty data f
 
 | Source | Coverage | Authentication |
 |--------|----------|----------------|
-| **UCDP GED** — Uppsala Conflict Data Program | All conflicts — georeferenced event deaths | `UCDP_API_KEY` env var (required since Feb 2026) |
+| **UCDP GED** — Uppsala Conflict Data Program | Mapped countries: georeferenced event deaths | `UCDP_API_KEY` env var (required since Feb 2026) |
 | **OHCHR** — UN Office of the High Commissioner for Human Rights | Ukraine civilian casualties (scraped) | None |
 | **OCHA oPt** — UN Office for Coordination of Humanitarian Affairs | Gaza total deaths (scraped) | None |
-| **ACLED** — Armed Conflict Location & Event Data | All conflicts (optional upgrade) | `ACLED_EMAIL` + `ACLED_KEY` env vars |
+| **ACLED** — Armed Conflict Location & Event Data | Mapped countries (optional) | `ACLED_EMAIL` + `ACLED_KEY` env vars |
 | **GDELT DOC 2.0** — Global Database of Events, Language and Tone | Breaking conflict headlines | None (public API) |
 
-When ACLED credentials are configured, ACLED takes priority over UCDP for the full conflict dataset. The API figure overrides the hardcoded baseline only when it is higher than the projected hardcoded estimate at the snapshot date.
+For the main country view ACLED takes priority over UCDP where available. OCHA takes precedence for Gaza. OHCHR civilian figures are independent and never added to a military estimate. The restricted chart view accepts UCDP and OCHA totals only, with OHCHR civilian context. It omits countries without an eligible reference. GDELT is never a casualty source. Fixed March 2026 articles and annual execution counts are not used to refresh Iran war fatalities.
 
-If all live sources fail, hardcoded baseline figures (derived from the above sources at a fixed point in time) are used as a fallback.
+If a retrieval fails, the prior value and retrieval time are retained and marked stale. On a cold start the main country view can contain static fallback records with no retrieval timestamp. Retrieval time does not imply an observation date. Scraped values require manual verification.
 
 ### Baseline Attribution (per-conflict)
 
@@ -197,36 +197,17 @@ tail -f logs/frontend.log
 
 ## API Documentation
 
-### `GET /api/conflicts`
-All conflict records (ACLED → UCDP priority). Used to override hardcoded baselines when the API figure is higher.
+### `GET /api/counter-conflicts`
+Returns the model inputs, not an automatically reconciled death toll. Each card can have a separate `reference` (country total) and `civilian_reference`. A missing reference is null. Source-specific uncertainty bounds are attached only to their own estimates.
 
-```json
-[
-  {
-    "id": "uuid",
-    "country": "Ukraine",
-    "region": "Eastern Europe",
-    "total_deaths": 185000,
-    "civilian_deaths": 12500,
-    "military_deaths": 172500,
-    "children_deaths": 580,
-    "data_sources": ["UCDP GED", "OHCHR", "UN OCHA"],
-    "status": "active"
-  }
-]
-```
+### `GET /api/conflicts` and `GET /api/stats`
+Country records include per-field provenance: kind, source, retrieval and observation timestamps, and stale status. Civilian, military and child counts are nullable. An incompatible civilian value remains in provenance with `exceeds_total` set. Aggregates with incomplete breakdowns return null rather than a misleading partial sum. The country dataset is not the 14-conflict projection.
+
+### `GET /api/chart-conflicts` and `GET /api/chart-stats`
+Restricted coverage as described above. An empty dataset returns null totals, not zero casualties.
 
 ### `GET /api/last-update`
-Metadata about the most recent data fetch.
-
-```json
-{
-  "fetched_at": "2026-03-18T14:00:00+00:00",
-  "sources": ["UCDP", "OHCHR/OCHA"],
-  "chart_sources": ["UCDP", "OHCHR/OCHA"],
-  "next_fetch_in_minutes": 47
-}
-```
+`attempted_at` records the latest completed collection attempt; `fetched_at` records the last successful retrieval of any main source. `sources` and `chart_sources` list successful inputs for the latest attempt. Consult individual records for freshness.
 
 ### `GET /api/news`
 Aggregated news articles from RSS feeds (~60 articles, 12+ sources).
@@ -236,30 +217,22 @@ Immediately triggers a full data refresh from all primary sources.
 
 ---
 
-## Data Refresh Cycle
+## Refresh and upgrade notes
 
-```
-Startup → Initial fetch from primary sources
-    ↓
-Every hour (APScheduler):
-    ├─ Query UCDP GED API (x-ucdp-access-token header)
-    ├─ Query ACLED API (if ACLED_EMAIL + ACLED_KEY are set)
-    ├─ Scrape OHCHR (Ukraine civilian death count)
-    ├─ Scrape OCHA oPt (Gaza total death count)
-    ├─ Fetch RSS feeds (12+ sources, ~60 articles)
-    ├─ Build conflict dataset (ACLED > UCDP priority)
-    ├─ Persist to MongoDB
-    └─ Store fetch timestamp + sources in system_metadata
+The hourly scheduler and manual refresh call [casualty_sources.py](backend/casualty_sources.py). [snapshots.py](backend/snapshots.py) atomically replaces one MongoDB document in `system_metadata` with ID `casualties-v1`. A slower older refresh cannot replace a newer one. The frontend polls every minute and recalculates projections from wall time each second.
 
-Counter page (/) — on mount + every 60s check:
-    ├─ GET /api/conflicts    → baseline override (API wins only if higher)
-    └─ GET /api/last-update  → "sources updated" timestamp
+Deploy the backend and frontend together. Existing `conflicts` and `chart_conflicts` collections are not deleted or migrated: their timestamps cannot establish field-level provenance. The first refresh starts a new snapshot. Check coverage and timestamps before switching traffic. Rollback uses the old application and its untouched collections. Consumers must handle nullable counts and country-name identifiers rather than random UUIDs.
 
-  Between fetches: per-conflict daily rates tick the counter forward
-  every second via requestAnimationFrame / setInterval.
+## Offline regression tests
+
+From the repository root with the backend dependencies installed:
+
+```sh
+(cd backend && python -m pip install mongomock-motor==0.0.36 && python -m unittest -v)
+(cd frontend && npm ci --legacy-peer-deps && CI=true npm test -- --watchAll=false --runInBand && npm run build)
 ```
 
----
+Tests use an in-memory MongoDB substitute and stubbed network responses. They do not verify real provider availability or baseline accuracy.
 
 ## Design Philosophy
 
