@@ -4,74 +4,22 @@ import { ComposableMap, Geographies, Geography } from 'react-simple-maps';
 import Header from '../components/Header';
 import GdeltAlertTicker from '../components/GdeltAlertTicker';
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+import { project } from '../lib/projections';
 
-// ─── DATA LOGIC ───────────────────────────────────────────────────────────────
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
 
-function estimateCurrentDeaths(conflict) {
-  const snap = new Date(conflict.snapDate);
-  const daysElapsed = Math.max(0, (Date.now() - snap) / 86400000);
-  return conflict.baseCumulative + Math.floor(daysElapsed * conflict.dailyRate);
-}
-
-function estimateCurrentChildDeaths(conflict) {
-  const snap = new Date(conflict.snapDate);
-  const daysElapsed = Math.max(0, (Date.now() - snap) / 86400000);
-  return conflict.childDeaths + Math.floor(daysElapsed * conflict.childDailyRate);
-}
-
-function estimateYTDDeaths(conflicts) {
-  const yearStart = new Date('2026-01-01T00:00:00Z');
-  return conflicts.reduce((sum, c) => {
-    if (c.dailyRate === 0) return sum;
-    const from = new Date(Math.max(new Date(c.startDate).getTime(), yearStart.getTime()));
-    const days = Math.max(0, (Date.now() - from) / 86400000);
-    return sum + Math.floor(days * c.dailyRate);
-  }, 0);
-}
-
-async function loadConflictData() {
-  const res = await axios.get(`${BACKEND_URL}/api/counter-conflicts`);
-  const { fetched_at, conflicts: raw } = res.data;
-
-  // Map snake_case API fields to camelCase for component use
-  const baseConflicts = raw.map(c => ({
-    id: c.id,
-    name: c.name,
-    region: c.region,
-    startDate: c.start_date,
-    flag: c.flag,
-    color: c.color,
-    baseCumulative: c.base_cumulative,
-    snapDate: c.snap_date,
-    dailyRate: c.daily_rate,
-    childDeaths: c.child_deaths,
-    childDailyRate: c.child_daily_rate,
-    childSource: c.child_source,
-    childSourceUrl: c.child_source_url,
-    source: c.source,
-    sourceUrl: c.source_url,
-    note: c.note,
-  }));
-
-  const conflicts = baseConflicts.map(c => ({
-    ...c,
-    currentDeaths: estimateCurrentDeaths(c),
-    currentChildDeaths: estimateCurrentChildDeaths(c),
-    startDateFormatted: new Date(c.startDate).toLocaleDateString('en-GB', {
-      year: 'numeric', month: 'long', day: 'numeric',
-    }),
-  }));
-
-  return {
-    conflicts,
-    totalDeaths: conflicts.reduce((s, c) => s + c.currentDeaths, 0),
-    totalChildDeaths: conflicts.reduce((s, c) => s + c.currentChildDeaths, 0),
-    childDailyRateTotal: baseConflicts.reduce((s, c) => s + c.childDailyRate, 0),
-    ytdDeaths: estimateYTDDeaths(baseConflicts),
-    sourcesUpdatedAt: fetched_at ? new Date(fetched_at) : null,
-    fetchedAt: fetched_at ?? null,
-  };
+function Reference({ item, label }) {
+  if (!item) return null;
+  return (
+    <p className="mt-2 text-micro leading-tight text-ph">
+      {label} · {item.kind} · {item.source} {item.version} · {fmt(item.value)}
+      {item.low != null && item.high != null && <> (range {fmt(item.low)} to {fmt(item.high)})</>}
+      <br />
+      {item.stale && <strong>STALE · </strong>}
+      Retrieved {new Date(item.retrieved_at).toUTCString()} · observation date unknown
+      {item.exceeds_total && <strong> · incompatible with country total</strong>}
+    </p>
+  );
 }
 
 // ─── UTILITIES ────────────────────────────────────────────────────────────────
@@ -83,10 +31,6 @@ function fmtShort(n) {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + 'M';
   if (n >= 1_000) return Math.round(n / 1_000) + 'K';
   return fmt(n);
-}
-
-function easeOutExpo(t) {
-  return t === 1 ? 1 : 1 - Math.pow(2, -10 * t);
 }
 
 // ─── CONFLICT CARD ────────────────────────────────────────────────────────────
@@ -132,7 +76,15 @@ function ConflictCard({ conflict, maxDeaths }) {
 
       {/* Note */}
       <p className="border-t-2 border-ph-faint pt-2 text-micro leading-tight text-ph-dim">
-        {conflict.note}
+        Model baseline: {fmt(conflict.baseCumulative)} on {conflict.snapDate.slice(0, 10)} UTC.
+        {' '}{conflict.note}
+      </p>
+      <Reference item={conflict.reference} label="Country reference" />
+      <Reference item={conflict.civilianReference} label="Civilian reference" />
+      <p className="text-micro leading-tight text-ph-dim">
+        {!conflict.reference && 'No country reference available. '}
+        Child projection: {fmt(conflict.currentChildDeaths)} from {fmt(conflict.childDeaths)}
+        {' '}+ {conflict.childDailyRate}/day · <a className="underline" href={conflict.childSourceUrl}>{conflict.childSource}</a>
       </p>
 
       {/* Source link */}
@@ -243,7 +195,7 @@ function BreakdownMap({ conflicts }) {
         y:         evt.clientY - rect.top,
         name:      conflict.name,
         region:    conflict.region,
-        deaths:    conflict.currentDeaths,
+        id:        conflict.id,
         dailyRate: conflict.dailyRate,
         flag:      conflict.flag,
       }
@@ -340,7 +292,7 @@ function BreakdownMap({ conflicts }) {
                   <span className="text-ph-dim">Est. deaths</span>
                   <span className="leader-dots" />
                   <span className="tabular-nums text-ph phosphor">
-                    {nf.format(Math.round(panel.deaths))}
+                    {nf.format(conflicts.find(c => c.id === panel.id)?.currentDeaths ?? 0)}
                   </span>
                 </div>
                 {panel.dailyRate > 0 && (
@@ -375,103 +327,46 @@ function BreakdownMap({ conflicts }) {
 
 // ─── MAIN PAGE ────────────────────────────────────────────────────────────────
 export default function CounterPage() {
-  const [data, setData] = useState(null);
-  const [status, setStatus] = useState('loading'); // 'loading' | 'live' | 'offline'
-  const [sourcesUpdatedAt, setSourcesUpdatedAt] = useState(null);
+  const [snapshot, setSnapshot] = useState(null);
+  const [status, setStatus] = useState('loading');
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const pending = useRef(false);
+  const snapshotAttempt = useRef(null);
 
-  // Refs for direct DOM counter updates (avoids re-render on every RAF tick)
-  const mainCounterRef = useRef(null);
-  const childCounterRef = useRef(null);
-  const tickRef = useRef(null); // { total, childTotal, totalDailyRate, childDailyRateTotal }
-  // Tracks the last backend fetched_at seen — used by the smart poll to detect
-  // when refresh_all_data() has fired without hammering /api/counter-conflicts.
-  const lastFetchedAt = useRef(null);
-
-  // ── Animation ──────────────────────────────────────────────────────────────
-  const animateCounter = useCallback((ref, from, to, duration = 1200) => {
-    if (!ref.current) return;
-    const start = performance.now();
-    const diff = to - from;
-    const tick = (now) => {
-      if (!ref.current) return;
-      const progress = Math.min((now - start) / duration, 1);
-      ref.current.textContent = fmt(Math.round(from + diff * easeOutExpo(progress)));
-      if (progress < 1) requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  }, []);
-
-  // ── Fetch & render ─────────────────────────────────────────────────────────
-  const fetchAndRender = useCallback(async () => {
-    setStatus('loading');
+  const refresh = useCallback(async (manual = false) => {
+    if (pending.current) return;
+    pending.current = true;
     try {
-      const d = await loadConflictData();
-      const prevTotal = tickRef.current?.total ?? 0;
-      const prevChildTotal = tickRef.current?.childTotal ?? 0;
-
-      setData(d);
-      if (d.fetchedAt) {
-        lastFetchedAt.current = d.fetchedAt;
+      if (manual) {
+        setStatus('loading');
+        const result = await axios.post(`${BACKEND_URL}/api/refresh`, null, { timeout: 180000 });
+        setRefreshFailed(result.data.status !== 'success');
       }
-      if (d.sourcesUpdatedAt) {
-        setSourcesUpdatedAt(d.sourcesUpdatedAt);
+      const response = await axios.get(`${BACKEND_URL}/api/counter-conflicts`, { timeout: 20000 });
+      setSnapshot(response.data);
+      if (response.data.attempted_at !== snapshotAttempt.current) {
+        snapshotAttempt.current = response.data.attempted_at;
+        setRefreshFailed(!response.data.sources?.length);
       }
       setStatus('live');
-
-      // Sync tick ref
-      tickRef.current = {
-        total: d.totalDeaths,
-        childTotal: d.totalChildDeaths,
-        totalDailyRate: d.conflicts.reduce((s, c) => s + c.dailyRate, 0),
-        childDailyRateTotal: d.childDailyRateTotal,
-      };
-
-      // Animate counters
-      const isFirst = prevTotal === 0;
-      animateCounter(mainCounterRef, prevTotal, d.totalDeaths, isFirst ? 2000 : 800);
-      animateCounter(childCounterRef, prevChildTotal, d.totalChildDeaths, isFirst ? 2000 : 800);
-    } catch (err) {
-      console.error('Counter fetch failed:', err);
+    } catch {
       setStatus('offline');
+    } finally {
+      pending.current = false;
     }
-  }, [animateCounter]);
-
-  // ── Mount: initial fetch + smart poll ─────────────────────────────────────
-  // On mount, fetch immediately. Then every 60s check /api/last-update (cheap
-  // single-doc read). Only call fetchAndRender() when fetched_at has changed,
-  // meaning the backend's hourly refresh_all_data() just completed.
-  useEffect(() => {
-    fetchAndRender();
-
-    const checkForUpdates = async () => {
-      try {
-        const { data: lu } = await axios.get(`${BACKEND_URL}/api/last-update`);
-        const fetchedAt = lu?.fetched_at ?? null;
-        if (fetchedAt && fetchedAt !== lastFetchedAt.current) {
-          fetchAndRender();
-        }
-      } catch {
-        // Non-fatal — next tick will retry
-      }
-    };
-
-    const id = setInterval(checkForUpdates, 60_000);
-    return () => clearInterval(id);
-  }, [fetchAndRender]);
-
-  // ── 1-second tick: increment counters smoothly ────────────────────────────
-  useEffect(() => {
-    const id = setInterval(() => {
-      if (!tickRef.current) return;
-      tickRef.current.total += tickRef.current.totalDailyRate / 86400;
-      tickRef.current.childTotal += tickRef.current.childDailyRateTotal / 86400;
-      if (mainCounterRef.current)
-        mainCounterRef.current.textContent = fmt(Math.round(tickRef.current.total));
-      if (childCounterRef.current)
-        childCounterRef.current.textContent = fmt(Math.round(tickRef.current.childTotal));
-    }, 1000);
-    return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    refresh();
+    const poll = setInterval(refresh, 60000);
+    // Use wall time, not accumulated ticks: background tabs must not drift.
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => { clearInterval(poll); clearInterval(tick); };
+  }, [refresh]);
+
+  const data = useMemo(() => snapshot && project(snapshot, now), [snapshot, now]);
+  const sourcesUpdatedAt = snapshot?.fetched_at ? new Date(snapshot.fetched_at) : null;
 
   // ── Derived values ─────────────────────────────────────────────────────────
   const conflicts = data?.conflicts ?? [];
@@ -490,17 +385,18 @@ export default function CounterPage() {
         <div className="tube-layer tube-band" aria-hidden="true" />
 
         <div className="tube-content flex min-h-[calc(100svh_-_1rem)] flex-col sm:min-h-[calc(100svh_-_3rem)]">
-          <Header />
+          <Header snapshot={snapshot} now={now} busy={status === 'loading'}
+            onRefresh={() => refresh(true)} />
 
           {/* Status strip */}
           <div className="border-b-2 border-ph-faint px-4 py-2 sm:px-6">
             <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
               <div className="min-w-0">
                 <h2 className="text-lead uppercase leading-none tracking-[0.08em] text-ph phosphor">
-                  &gt; Live conflict death counter
+                  &gt; Conflict death projections
                 </h2>
                 <p className="mt-1 text-micro uppercase tracking-[0.08em] text-ph-dim">
-                  Real-time estimates · {conflicts.length} tracked conflicts · interpolated from verified baselines
+                  {conflicts.length} tracked conflicts · fixed daily rates, not live reports
                 </p>
               </div>
               {/* Status indicator */}
@@ -516,13 +412,14 @@ export default function CounterPage() {
           <div className="flex-1">
             <div className="mx-auto max-w-[1000px] space-y-8 px-4 py-7 sm:px-6">
 
+              {status === 'offline' && snapshot && <p role="alert">Connection failed. Showing cached references and model projections.</p>}
+              {status === 'live' && refreshFailed && <p role="alert">No new reference data. Model projections continue independently.</p>}
               {/* ── Hero counter ── */}
               <section className="text-center">
                 <p className="text-micro uppercase tracking-[0.2em] text-ph-dim">
-                  [ Estimated global conflict deaths ]
+                  [ Projected deaths across tracked conflicts ]
                 </p>
                 <div
-                  ref={mainCounterRef}
                   className="mt-1 text-[clamp(52px,13vw,112px)] leading-[0.95] tabular-nums text-ph phosphor"
                 >
                   {data ? fmt(data.totalDeaths) : '—'}
@@ -531,14 +428,15 @@ export default function CounterPage() {
                 <p className="mt-2 text-micro uppercase tracking-[0.08em] text-ph-dim">
                   {sourcesUpdatedAt ? (
                     <>
-                      <span>Sources updated </span>
+                      <span>Last successful retrieval </span>
                       <span className="text-ph">
                         {sourcesUpdatedAt.toLocaleString('en-GB', {
                           day: 'numeric', month: 'short', year: 'numeric',
                           hour: '2-digit', minute: '2-digit', timeZoneName: 'short',
                         })}
                       </span>
-                      <span> · ACLED · UCDP · UN</span>
+                      {data.staleCount > 0 && <strong> · {data.staleCount} stale references</strong>}
+                      {!snapshot.sources?.length && <strong> · latest refresh unavailable</strong>}
                     </>
                   ) : status === 'loading' ? (
                     <>
@@ -554,9 +452,9 @@ export default function CounterPage() {
               <div className="grid grid-cols-3 gap-2 sm:gap-3">
                 {[
                   {
-                    label: 'Deaths in 2026',
+                    label: `Projected in ${data?.year ?? new Date(now).getUTCFullYear()}`,
                     value: data ? fmtShort(data.ytdDeaths) : '—',
-                    sub: 'year-to-date',
+                    sub: 'year-to-date · UTC',
                   },
                   {
                     label: 'Tracked Conflicts',
@@ -609,12 +507,11 @@ export default function CounterPage() {
                         &gt; Children killed
                       </h3>
                       <p className="mt-1 text-micro uppercase tracking-[0.18em] text-ph-dim">
-                        Estimated across all tracked conflicts
+                        Projected from separate child baselines
                       </p>
                     </div>
                     <div className="text-right">
                       <div
-                        ref={childCounterRef}
                         className="text-title leading-none tabular-nums text-ph phosphor"
                       >
                         {fmt(data.totalChildDeaths)}
@@ -652,7 +549,7 @@ export default function CounterPage() {
                       &gt; Conflict breakdown
                     </h3>
                     <span className="text-micro uppercase tracking-[0.18em] text-ph-dim">
-                      sorted by death toll
+                      sorted by projection
                     </span>
                   </div>
                   <BreakdownMap conflicts={sortedConflicts} />
@@ -684,10 +581,12 @@ export default function CounterPage() {
               {/* ── Footer / attribution ── */}
               <footer className="border-t-2 border-ph-faint pb-6 pt-5">
                 <p className="max-w-2xl text-micro leading-tight text-ph-dim">
-                  Death figures are served by the WatchTower backend, which queries ACLED, UCDP, UN OHCHR,
-                  and OCHA hourly. Between fetches, counts are interpolated forward using conflict-specific
-                  daily death rates. All figures represent minimum documented deaths; true totals are higher.
-                  Children death data from UNICEF, Save the Children, AAPP, and conflict-specific monitors.
+                  Each projection adds a fixed daily rate to a dated baseline. Year-to-date figures
+                  use that rate from January 1 UTC or the conflict start, whichever is later.
+                  These are model estimates, not documented minimums. No statistical confidence
+                  interval is available for this model. Country references may cover other periods
+                  or events and never reset the projections. Missing breakdowns are unknown, not zero.
+                  A stale reference means the last retrieval failed or is over two hours old.
                 </p>
                 <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1">
                   {[
@@ -696,7 +595,7 @@ export default function CounterPage() {
                     { label: 'UN OCHA', url: 'https://www.unocha.org' },
                     { label: 'OHCHR', url: 'https://www.ohchr.org' },
                     { label: 'UNICEF', url: 'https://www.unicef.org' },
-                    { label: 'GitHub', url: 'https://github.com/n3rmix/conflict-counter' },
+                    { label: 'GitHub', url: 'https://github.com/n3rmix/WatchTower' },
                   ].map(({ label, url }) => (
                     <a
                       key={label}

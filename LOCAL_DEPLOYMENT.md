@@ -158,9 +158,8 @@ Use MongoDB Compass or `mongosh` with your Atlas connection string:
 ```bash
 mongosh "mongodb+srv://<username>:<password>@cluster0.xxxxx.mongodb.net/conflict_tracker"
 show collections
-# Expected: chart_conflicts, conflicts, news_articles, system_metadata
-db.conflicts.countDocuments()        # → 9
-db.chart_conflicts.countDocuments()  # → 9
+# After the first refresh:
+db.system_metadata.findOne({_id: "casualties-v1"}, {attempted_at:1, fetched_at:1, sources:1, chart_sources:1})
 db.news_articles.countDocuments()    # → ~60
 exit
 ```
@@ -171,13 +170,9 @@ Or open Atlas in the browser: **Browse Collections → conflict_tracker**.
 
 Open `http://localhost:3000`. You should see:
 
-- Header with "Sources updated" timestamp and `UCDP · OHCHR/OCHA` source pills
-- Four stat cards (Total Deaths, Civilian, Military, Children)
-- Spinning WebGL globe with 9 pulsing red markers at conflict regions
-- Active conflicts counter (9)
-- Casualty Breakdown pie chart with `UCDP · OHCHR/OCHA` source pills
-- Deaths by Country bar chart with `UCDP · OHCHR/OCHA` source pills
-- Conflict detail table (9 rows)
+- Header with the last successful retrieval, when available
+- Dated projection baselines, separate country references and stale indicators
+- A map and cards for the 14 tracked conflicts
 - Scrolling news ticker
 
 ---
@@ -207,10 +202,8 @@ Open `http://localhost:3000`. You should see:
 
 | Collection | Description |
 |-----------|-------------|
-| `conflicts` | Full conflict dataset (ACLED → UCDP priority) — detail table + stat cards |
-| `chart_conflicts` | UCDP + OHCHR/OCHA only — Casualty Breakdown + Deaths by Country charts |
 | `news_articles` | RSS articles (~60 documents, refreshed hourly) |
-| `system_metadata` | Last fetch timestamp, sources used, chart sources |
+| `system_metadata` | Atomic casualties-v1 snapshot with records, chart view and retrieval metadata |
 
 ---
 
@@ -291,7 +284,7 @@ Request a new token at [ucdp.uu.se](https://ucdp.uu.se) if your current one is i
 ### Charts show no data / source pills missing
 
 1. Check backend logs for UCDP fetch errors
-2. Confirm `db.chart_conflicts.countDocuments()` returns 9 in `mongosh`
+2. Confirm `db.system_metadata.findOne({_id:"casualties-v1"})` contains a chart snapshot in `mongosh`
 3. Force a refresh: `curl -X POST http://localhost:8001/api/refresh`
 
 ### Python dependency issues
@@ -322,8 +315,8 @@ Both servers support hot reload:
 
 | Task | File |
 |------|------|
-| Add/edit conflict baseline data | `backend/server.py` → `BASELINE_CONFLICTS` |
-| Tune UCDP/OHCHR/OACA fetch logic | `backend/server.py` → `fetch_ucdp_data()`, `scrape_ohchr_*`, `scrape_oaca_*` |
+| Add/edit conflict baseline data | `backend/baselines.py` → `BASELINE_CONFLICTS` and `COUNTER_CONFLICTS_METADATA` |
+| Tune UCDP/OHCHR/OCHA fetch logic | `backend/casualty_sources.py` → `fetch_ucdp_data()`, `scrape_ohchr_*`, `scrape_ocha_*` |
 | Add RSS feed sources | `backend/server.py` → `RSS_FEEDS` |
 | Edit dashboard layout | `frontend/src/pages/Dashboard.js` |
 | Edit header | `frontend/src/components/Header.js` |
@@ -373,6 +366,6 @@ open http://localhost:3000
 ## Support
 
 1. Check logs in both terminal windows
-2. Verify MongoDB is running and the database has 9 documents in `conflicts`
+2. Verify MongoDB is running and the `casualties-v1` document exists in `system_metadata`
 3. Confirm `UCDP_API_KEY` is set and valid
 4. Review [GitHub Issues](https://github.com/YOUR_USERNAME/watchtower/issues)

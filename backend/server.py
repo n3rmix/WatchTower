@@ -6,7 +6,10 @@ import os
 import json
 import logging
 import re
-import ssl
+from casualty_sources import (Pages, ACLED_COUNTRY_MAP, UCDP_COUNTRY_MAP, UCDP_API_BASE,
+                              UCDP_VERSION, collect, get_acled_credentials, get_ucdp_api_key)
+from baselines import BASELINE_CONFLICTS
+from snapshots import read_snapshot, publish, counter_payload, statistics, chart_view
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional, Dict
@@ -14,7 +17,6 @@ import uuid
 from datetime import datetime, timezone, timedelta
 import feedparser
 import aiohttp
-from bs4 import BeautifulSoup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import asyncio
 import zipfile
@@ -26,12 +28,6 @@ import certifi
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
-
-# SSL context for web scraping. Built explicitly so that the OPENSSL_CONF env
-# var (set for MongoDB Atlas TLS compatibility) does not interfere with
-# outbound HTTPS requests to OHCHR, OCHA, etc.
-_SCRAPE_SSL = ssl.create_default_context(cafile=certifi.where())
-_SCRAPE_SSL.minimum_version = ssl.TLSVersion.TLSv1_2
 
 # MongoDB connection (Atlas — TLS verified against certifi CA bundle)
 mongo_url = os.environ['MONGO_URL']
@@ -65,8 +61,6 @@ RSS_FEEDS = [
 ]
 
 # UCDP API configuration
-UCDP_API_BASE = "https://ucdpapi.pcr.uu.se/api"
-UCDP_VERSION = "25.1"
 # GED Candidate dataset — near-real-time monthly release, higher version number.
 # Versions follow the pattern YY.0.M (e.g. 26.0.3 = March 2026).
 # If the env var is not set we compute the two most recent plausible versions
@@ -87,33 +81,6 @@ def _candidate_versions_to_try() -> List[str]:
         versions.append(f"{year % 100}.0.{month}")
     return versions
 
-# Country IDs for the UCDP API Country= parameter (Gleditsch-Ward codes).
-# The parameter accepts comma-separated IDs, which is used where a conflict
-# spans both an old and a current country code (e.g. Yemen pre/post unification).
-UCDP_COUNTRY_MAP = {
-    'Ukraine':        '369',
-    'Gaza/Palestine': '666',        # Gaza events coded under Israel (GW 666)
-    'Sudan':          '625',
-    'Myanmar':        '775',
-    'Syria':          '652',
-    'Yemen':          '678,679',    # North Yemen (678) + unified Yemen (679)
-    'Ethiopia':       '530',
-    'DRC (Congo)':    '490',
-    # Iran excluded: protest crackdowns and shadow-war events fall outside
-    # UCDP's battle-deaths methodology; baseline figure is used instead.
-}
-
-ACLED_COUNTRY_MAP = {
-    'Ukraine': 'Ukraine',
-    'Gaza/Palestine': 'Palestine',
-    'Sudan': 'Sudan',
-    'Myanmar': 'Myanmar',
-    'Syria': 'Syria',
-    'Yemen': 'Yemen',
-    'Ethiopia': 'Ethiopia',
-    'DRC (Congo)': 'Democratic Republic of Congo',
-    'Iran': 'Iran',
-}
 
 # UCDP geographic region code → human-readable name
 UCDP_REGION_MAP: Dict[int, str] = {
@@ -138,14 +105,15 @@ class ConflictData(BaseModel):
     deaths_low: Optional[int] = None
     deaths_high: Optional[int] = None
     intensity_tier: str = "Low"
-    civilian_deaths: int
-    military_deaths: int
-    children_deaths: int
+    civilian_deaths: Optional[int] = None
+    military_deaths: Optional[int] = None
+    children_deaths: Optional[int] = None
+    provenance: Dict = Field(default_factory=dict)
     description: str = ""
     countries_involved: List[str] = []
     parties_involved: List[str] = []
     data_sources: List[str] = []
-    last_updated: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_updated: Optional[datetime] = None
     status: str = "active"
 
 class NewsArticle(BaseModel):
@@ -167,362 +135,6 @@ class APIKeyConfig(BaseModel):
     api_key: str
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-
-
-# ─── Live data fetching helpers ───────────────────────────────────────────────
-
-def get_acled_credentials():
-    """Return ACLED email and API key from environment variables."""
-    email = os.environ.get("ACLED_EMAIL") or None
-    key = os.environ.get("ACLED_KEY") or None
-    return email, key
-
-
-def get_ucdp_api_key() -> Optional[str]:
-    """Return the UCDP access token from the UCDP_API_KEY environment variable."""
-    return os.environ.get("UCDP_API_KEY") or None
-
-
-async def fetch_ucdp_deaths_for_country(
-    country_id: str,
-    session: aiohttp.ClientSession,
-    api_key: Optional[str] = None,
-) -> Optional[Dict]:
-    """Fetch cumulative deaths and actor names from the UCDP GED API for a country.
-
-    Returns a dict with keys:
-      total       – sum of best-estimate deaths across all events
-      low         – sum of low-estimate deaths
-      high        – sum of high-estimate deaths
-      event_count – total number of GED events
-      parties     – sorted list of unique side_a / side_b actor names
-
-    country_id is a comma-separated string of Gleditsch-Ward country codes,
-    e.g. '369' for Ukraine or '678,679' for Yemen (spans two GW codes).
-    Sends x-ucdp-access-token when an API key is configured (required since Feb 2026).
-    Paginates through all result pages.
-    """
-    try:
-        url = f"{UCDP_API_BASE}/gedevents/{UCDP_VERSION}"
-        headers: Dict[str, str] = {}
-        if api_key:
-            headers["x-ucdp-access-token"] = api_key
-        page_size = 1000
-        page = 1
-        total = low = high = event_count = 0
-        parties: set = set()
-        while True:
-            params = {"pagesize": page_size, "page": page, "Country": country_id}
-            async with session.get(
-                url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
-            ) as resp:
-                if resp.status != 200:
-                    logger.warning(f"UCDP returned HTTP {resp.status} for country_id={country_id}")
-                    break
-                data = await resp.json()
-                results = data.get("Result", [])
-                if not results:
-                    break
-                event_count += len(results)
-                for event in results:
-                    total += int(event.get("best", 0) or 0)
-                    low   += int(event.get("low",  0) or 0)
-                    high  += int(event.get("high", 0) or 0)
-                    for side in ("side_a", "side_b"):
-                        name = (event.get(side) or "").strip()
-                        if name:
-                            parties.add(name)
-                if len(results) < page_size:
-                    break
-                page += 1
-        if total <= 0:
-            return None
-        logger.info(
-            f"UCDP: country_id={country_id} → {total} deaths "
-            f"(low={low}, high={high}, {event_count} events, {len(parties)} actors, {page} page(s))"
-        )
-        return {"total": total, "low": low, "high": high, "event_count": event_count, "parties": sorted(parties)}
-    except Exception as e:
-        logger.warning(f"UCDP fetch error for country_id={country_id}: {e}")
-    return None
-
-
-async def fetch_ucdp_data() -> Dict[str, Dict]:
-    """Fetch UCDP GED data for all tracked conflicts.
-
-    Returns {conflict_country: {"total": int, "low": int, "high": int, "parties": List[str]}}.
-    """
-    api_key = get_ucdp_api_key()
-    results: Dict[str, Dict] = {}
-    async with aiohttp.ClientSession(headers={"User-Agent": "WatchTower/1.0"}) as session:
-        tasks = []
-        keys = []
-        for conflict_country, ucdp_country in UCDP_COUNTRY_MAP.items():
-            keys.append(conflict_country)
-            tasks.append(fetch_ucdp_deaths_for_country(ucdp_country, session, api_key))
-        raw = await asyncio.gather(*tasks, return_exceptions=True)
-        for key, item in zip(keys, raw):
-            if isinstance(item, dict):
-                results[key] = item
-    logger.info(f"UCDP fetch complete: {len(results)}/{len(UCDP_COUNTRY_MAP)} countries updated")
-    return results
-
-
-def compute_intensity_tier(event_count: int, total_deaths: int) -> str:
-    """Derive a conflict intensity tier from GED event count and total deaths.
-
-    When UCDP event data is available the score combines activity volume
-    (events) and lethality (deaths-per-event).  When only deaths are known
-    (no UCDP coverage) a deaths-only threshold is used as a fallback.
-
-    Tiers: Critical · High · Medium · Low
-    """
-    if event_count > 0:
-        death_rate = total_deaths / event_count          # deaths per event
-        score = (event_count / 100) + (death_rate * 2)  # weighted composite
-        if score >= 50 or total_deaths >= 100_000:
-            return "Critical"
-        if score >= 10 or total_deaths >= 20_000:
-            return "High"
-        if score >= 2 or total_deaths >= 5_000:
-            return "Medium"
-        return "Low"
-    # Deaths-only fallback (no UCDP coverage)
-    if total_deaths >= 100_000:
-        return "Critical"
-    if total_deaths >= 20_000:
-        return "High"
-    if total_deaths >= 5_000:
-        return "Medium"
-    return "Low"
-
-
-async def fetch_acled_deaths_for_country(
-    country_name: str, email: str, api_key: str, session: aiohttp.ClientSession
-) -> Optional[int]:
-    """Fetch total fatalities for a country from the ACLED API."""
-    try:
-        url = "https://api.acleddata.com/acled/read"
-        params = {
-            "key": api_key,
-            "email": email,
-            "country": country_name,
-            "fields": "fatalities",
-            "limit": 0,
-        }
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                total = sum(int(e.get("fatalities", 0) or 0) for e in data.get("data", []))
-                logger.info(f"ACLED: {country_name} → {total} fatalities")
-                return total if total > 0 else None
-    except Exception as e:
-        logger.warning(f"ACLED fetch error for {country_name}: {e}")
-    return None
-
-
-async def fetch_acled_data(email: str, api_key: str) -> Dict[str, int]:
-    """Fetch ACLED fatalities for all tracked conflicts."""
-    results: Dict[str, int] = {}
-    async with aiohttp.ClientSession(headers={"User-Agent": "WatchTower/1.0"}) as session:
-        tasks = []
-        keys = []
-        for conflict_country, acled_country in ACLED_COUNTRY_MAP.items():
-            keys.append(conflict_country)
-            tasks.append(fetch_acled_deaths_for_country(acled_country, email, api_key, session))
-        totals = await asyncio.gather(*tasks, return_exceptions=True)
-        for key, total in zip(keys, totals):
-            if isinstance(total, int) and total is not None:
-                results[key] = total
-    logger.info(f"ACLED fetch complete: {len(results)}/{len(ACLED_COUNTRY_MAP)} countries updated")
-    return results
-
-
-async def scrape_ohchr_ukraine_civilian_deaths() -> Optional[int]:
-    """
-    Scrape OHCHR Ukraine monitor page for the latest confirmed civilian death count.
-    Returns the number if found, None otherwise.
-    """
-    urls_to_try = [
-        "https://www.ohchr.org/en/news/latest/ukraine",
-        "https://ukraine.un.org/en/sdgs",
-    ]
-    try:
-        connector = aiohttp.TCPConnector(ssl=_SCRAPE_SSL)
-        async with aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WatchTower/1.0)"},
-            connector=connector,
-        ) as session:
-            for url in urls_to_try:
-                try:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                        if resp.status == 200:
-                            html = await resp.text()
-                            text = BeautifulSoup(html, 'lxml').get_text(" ", strip=True)
-                            patterns = [
-                                r'(\d[\d,]+)\s+civilians?\s+(?:have been\s+)?(?:were\s+)?killed',
-                                r'killed\s+(?:at least\s+)?(\d[\d,]+)\s+civilians?',
-                                r'civilian\s+(?:deaths?|casualties?|fatalities?)\s*[:\-–]\s*(\d[\d,]+)',
-                                r'(\d[\d,]+)\s+civilian\s+deaths?',
-                            ]
-                            for pattern in patterns:
-                                match = re.search(pattern, text, re.IGNORECASE)
-                                if match:
-                                    num = int(match.group(1).replace(',', ''))
-                                    if 1000 < num < 1_000_000:  # Sanity check
-                                        logger.info(f"OHCHR Ukraine civilian deaths: {num}")
-                                        return num
-                except Exception as e:
-                    logger.warning(f"OHCHR scrape attempt failed for {url}: {e}")
-    except Exception as e:
-        logger.warning(f"OHCHR Ukraine scrape error: {e}")
-    return None
-
-
-async def scrape_ocha_gaza_deaths() -> Optional[int]:
-    """
-    Scrape OCHA oPt pages for the latest Gaza total death count.
-    Returns the number if found, None otherwise.
-    """
-    urls_to_try = [
-        "https://www.ochaopt.org/content/hostilities-gaza-strip-and-israel-flash-update",
-        "https://www.ochaopt.org/",
-    ]
-    try:
-        connector = aiohttp.TCPConnector(ssl=_SCRAPE_SSL)
-        async with aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WatchTower/1.0)"},
-            connector=connector,
-        ) as session:
-            for url in urls_to_try:
-                try:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                        if resp.status == 200:
-                            html = await resp.text()
-                            text = BeautifulSoup(html, 'lxml').get_text(" ", strip=True)
-                            patterns = [
-                                r'(\d[\d,]+)\s+Palestinians?\s+(?:have been\s+)?(?:were\s+)?killed',
-                                r'(\d[\d,]+)\s+people\s+(?:have been\s+)?killed\s+in\s+Gaza',
-                                r'killed\s+(?:at least\s+)?(\d[\d,]+)\s+Palestinians?',
-                                r'total\s+(?:deaths?|fatalities?|killed)\s*[:\-–]\s*(\d[\d,]+)',
-                            ]
-                            for pattern in patterns:
-                                match = re.search(pattern, text, re.IGNORECASE)
-                                if match:
-                                    num = int(match.group(1).replace(',', ''))
-                                    if 1000 < num < 500_000:  # Sanity check
-                                        logger.info(f"OCHA Gaza total deaths: {num}")
-                                        return num
-                except Exception as e:
-                    logger.warning(f"OCHA scrape attempt failed for {url}: {e}")
-    except Exception as e:
-        logger.warning(f"OCHA Gaza scrape error: {e}")
-    return None
-
-
-async def scrape_hengaw_iran_deaths() -> Optional[int]:
-    """
-    Scrape Hengaw war casualty reports for total deaths in Iran.
-    Tries the most recent article numbers first, falls back to earlier ones.
-    Returns total killed if found, None otherwise.
-    """
-    # Probe from high to low — Hengaw increments article numbers per report
-    article_numbers = list(range(25, 4, -1))
-    urls_to_try = [
-        f"https://hengaw.net/en/reports-and-statistics-1/2026/03/article-{n}"
-        for n in article_numbers
-    ]
-    patterns = [
-        r'(\d[\d,]+)\s+killed(?:,|\s+in|\s+including)',
-        r'death\s+toll\s+(?:reaches?|hits?)\s+(\d[\d,]+)',
-        r'at\s+least\s+(\d[\d,]+)\s+(?:people\s+)?(?:had\s+been\s+)?killed',
-        r'(\d[\d,]+)\s+people\s+(?:had\s+been\s+)?killed',
-        r'total(?:.*?)(\d[\d,]+)(?:\s+killed|\s+dead)',
-    ]
-    try:
-        connector = aiohttp.TCPConnector(ssl=_SCRAPE_SSL)
-        async with aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WatchTower/1.0)"},
-            connector=connector,
-        ) as session:
-            for url in urls_to_try:
-                try:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                        if resp.status != 200:
-                            continue
-                        html = await resp.text()
-                        text = BeautifulSoup(html, 'lxml').get_text(" ", strip=True)
-                        for pattern in patterns:
-                            match = re.search(pattern, text, re.IGNORECASE)
-                            if match:
-                                num = int(match.group(1).replace(',', ''))
-                                if 1_000 < num < 200_000:
-                                    logger.info(f"Hengaw Iran war deaths: {num} (from {url})")
-                                    return num
-                except Exception as e:
-                    logger.warning(f"Hengaw scrape attempt failed for {url}: {e}")
-    except Exception as e:
-        logger.warning(f"Hengaw Iran scrape error: {e}")
-    return None
-
-
-async def scrape_ihr_iran_deaths() -> Optional[int]:
-    """
-    Scrape Iran Human Rights (IHR) annual report for total execution count.
-    Used as fallback if Hengaw war data is unavailable.
-    Returns total executions if found, None otherwise.
-    """
-    urls_to_try = [
-        "https://iranhr.net/en/reports/42/",   # 2024 annual report (975 executions)
-        "https://iranhr.net/en/articles/",
-    ]
-    patterns = [
-        r'at\s+least\s+(\d[\d,]+)\s+people\s+were\s+executed',
-        r'(\d[\d,]+)\s+people\s+were\s+executed',
-        r'(\d[\d,]+)\s+executions?\s+(?:in|recorded|were)',
-        r'executed\s+(?:at\s+least\s+)?(\d[\d,]+)',
-    ]
-    try:
-        connector = aiohttp.TCPConnector(ssl=_SCRAPE_SSL)
-        async with aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WatchTower/1.0)"},
-            connector=connector,
-        ) as session:
-            for url in urls_to_try:
-                try:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                        if resp.status != 200:
-                            continue
-                        html = await resp.text()
-                        text = BeautifulSoup(html, 'lxml').get_text(" ", strip=True)
-                        for pattern in patterns:
-                            match = re.search(pattern, text, re.IGNORECASE)
-                            if match:
-                                num = int(match.group(1).replace(',', ''))
-                                if 100 < num < 5_000:
-                                    logger.info(f"IHR Iran executions: {num} (from {url})")
-                                    return num
-                except Exception as e:
-                    logger.warning(f"IHR scrape attempt failed for {url}: {e}")
-    except Exception as e:
-        logger.warning(f"IHR Iran scrape error: {e}")
-    return None
-
-
-async def update_last_fetch_metadata(sources_used: List[str], chart_sources: Optional[List[str]] = None):
-    """Store the timestamp of the most recent successful live data fetch."""
-    now = datetime.now(timezone.utc)
-    await db.system_metadata.update_one(
-        {"key": "last_fetch"},
-        {"$set": {
-            "key": "last_fetch",
-            "fetched_at": now.isoformat(),
-            "sources": sources_used,
-            "chart_sources": chart_sources if chart_sources is not None else sources_used,
-        }},
-        upsert=True,
-    )
-    return now
 
 
 # ─── RSS news fetching ────────────────────────────────────────────────────────
@@ -563,615 +175,10 @@ async def fetch_rss_feeds():
     return all_articles
 
 
-# ─── Conflict data with live source integration ───────────────────────────────
-
-# Baseline conflict data used as fallback when live sources are unavailable.
-BASELINE_CONFLICTS = [
-    {
-        'country': 'Ukraine',
-        'region': 'Eastern Europe',
-        'total_deaths': 465000,
-        'civilian_deaths': 15200,
-        'military_deaths': 449800,
-        'children_deaths': 620,
-        'description': 'Ongoing large-scale conventional war between Russia and Ukraine since February 2022, now in its fourth year. Russia continues offensive operations in Donetsk and long-range strikes on Ukrainian cities and energy infrastructure. Combined military losses are estimated at over 465,000 killed (CSIS: ~325,000 Russian, ~140,000 Ukrainian). OHCHR confirmed 15,172 Ukrainian civilian deaths and 41,378 injured by January 2026.',
-        'countries_involved': ['Ukraine', 'Russia'],
-        'parties_involved': ['Ukrainian Armed Forces', 'Russian Armed Forces', 'Ukrainian Territorial Defense', 'Azov Brigade', 'Russian National Guard (Rosgvardiya)', 'North Korean Forces'],
-        'data_sources': ['OHCHR', 'Mediazona', 'BBC Russia', 'CSIS', 'Ukraine MOD'],
-        'status': 'active',
-        'escalation_date': '2022-02-24',   # Full-scale Russian invasion
-    },
-    {
-        'country': 'Gaza/Palestine',
-        'region': 'Middle East',
-        'total_deaths': 75000,
-        'civilian_deaths': 62000,
-        'military_deaths': 13000,
-        'children_deaths': 19000,
-        'description': 'Israeli military campaign in Gaza following Hamas attack of October 7, 2023. By February 2026 the Gaza Health Ministry recorded 72,045+ Palestinian deaths and 171,686 injuries. Independent Lancet research estimated 75,200 violent deaths through January 2025, with the Max Planck Institute update suggesting the total likely exceeds 100,000 when indirect deaths are included. Approximately 80% of those killed are estimated to be civilians; women, children, and the elderly comprise 56% of the dead.',
-        'countries_involved': ['Palestine', 'Israel'],
-        'parties_involved': ['Israeli Defense Forces (IDF)', 'Hamas', 'Palestinian Islamic Jihad', 'Al-Qassam Brigades', 'Al-Quds Brigades', 'Israeli Security Forces'],
-        'data_sources': ['Gaza Health Ministry', 'OCHA', 'OHCHR', 'UNRWA', 'The Lancet'],
-        'status': 'active',
-        'escalation_date': '2023-10-07',   # Hamas attack / Israeli ground operation
-    },
-    {
-        'country': 'Sudan',
-        'region': 'Africa',
-        'total_deaths': 70000,
-        'civilian_deaths': 62000,
-        'military_deaths': 8000,
-        'children_deaths': 22000,
-        'description': 'Catastrophic civil war between the Sudanese Armed Forces (SAF) and the Rapid Support Forces (RSF) since April 2023, now widely characterised as genocide in Darfur. The London School of Hygiene & Tropical Medicine estimated over 61,000 deaths in Khartoum State alone for April 2023–June 2024. Conservative estimates place the total toll at 62,000–150,000; former US envoy suggested up to 400,000. At least 3,384 civilians were killed in H1 2025. Africa\'s deadliest active conflict.',
-        'countries_involved': ['Sudan'],
-        'parties_involved': ['Sudanese Armed Forces (SAF)', 'Rapid Support Forces (RSF)', 'Sudan Liberation Movement', 'Justice and Equality Movement', 'Sudan People\'s Liberation Movement-North'],
-        'data_sources': ['ACLED', 'OHCHR', 'Sudan Doctors Syndicate', 'WHO', 'OCHA Sudan'],
-        'status': 'active',
-        'escalation_date': '2023-04-15',   # SAF–RSF fighting erupted
-    },
-    {
-        'country': 'Myanmar',
-        'region': 'Southeast Asia',
-        'total_deaths': 75000,
-        'civilian_deaths': 63000,
-        'military_deaths': 12000,
-        'children_deaths': 8500,
-        'description': 'Civil war between Myanmar\'s military junta (Tatmadaw) and a broad coalition of ethnic armed organisations and the People\'s Defense Forces since the February 2021 coup. The UN estimates more than 75,000 total deaths. Military airstrikes rose 52% in 2025 compared to 2024, with deliberate strikes on hospitals, schools, and IDP camps. Between February 2021 and March 2026, over 5,912 airstrikes were recorded, killing at least 4,865 people. Over 3 million civilians are displaced.',
-        'countries_involved': ['Myanmar'],
-        'parties_involved': ['Myanmar Military (Tatmadaw)', 'People\'s Defense Forces (PDF)', 'Arakan Army (AA)', 'Karen National Union (KNU)', 'Kachin Independence Army (KIA)', 'Myanmar National Democratic Alliance Army (MNDAA)', 'National Unity Government (NUG)'],
-        'data_sources': ['AAPP', 'UCDP', 'UN Human Rights Office', 'Myanmar Witness', 'ACLED'],
-        'status': 'active',
-        'escalation_date': '2023-10-27',   # Operation 1027 — AA/MNDAA/TNL offensive
-    },
-    {
-        'country': 'Syria',
-        'region': 'Middle East',
-        'total_deaths': 660000,
-        'civilian_deaths': 200000,
-        'military_deaths': 460000,
-        'children_deaths': 31000,
-        'description': 'Syria\'s civil war entered a new phase in December 2024 when the Assad regime fell after a swift HTS-led offensive. The Syrian Observatory for Human Rights estimated 656,493 killed through March 2025 (199,068 civilians). In 2025, 3,666 further deaths were recorded including over 1,000 Alawite civilians killed in coastal clashes in March 2025. January 2026 saw renewed clashes in Aleppo between transitional forces and the SDF. The transitional government faces fragile security and ongoing residual ISIS activity.',
-        'countries_involved': ['Syria', 'Turkey', 'United States', 'Israel'],
-        'parties_involved': ['Syrian Democratic Forces (SDF)', 'Hayat Tahrir al-Sham (HTS)', 'Syrian National Army (SNA)', 'ISIS remnants', 'Turkish Armed Forces', 'US Coalition', 'Syrian Transitional Government Forces'],
-        'data_sources': ['Syrian Observatory for Human Rights (SOHR)', 'SNHR', 'VDC', 'UN Human Rights', 'OHCHR'],
-        'status': 'active',
-        'escalation_date': '2024-11-27',   # HTS/rebel offensive; Assad fell Dec 2024
-    },
-    {
-        'country': 'Yemen',
-        'region': 'Middle East',
-        'total_deaths': 390000,
-        'civilian_deaths': 155000,
-        'military_deaths': 235000,
-        'children_deaths': 12000,
-        'description': 'Yemen\'s civil war (2014–present) killed an estimated 377,000 by end of 2021 per the UN, with the majority from indirect causes (disease, famine). Since then, the Houthi movement has expanded to Red Sea shipping attacks, drawing large-scale US and UK airstrikes from January 2024. A US bombing campaign between March–May 2025 (339 strikes in 53 days) killed at least 238 civilians. By 2026, 21 million Yemenis require humanitarian aid, including 11 million children.',
-        'countries_involved': ['Yemen', 'Saudi Arabia', 'UAE', 'Iran', 'United States', 'United Kingdom'],
-        'parties_involved': ['Houthi Movement (Ansar Allah)', 'Yemeni Government Forces', 'Saudi-led Coalition', 'Southern Transitional Council (STC)', 'Al-Qaeda in Arabian Peninsula (AQAP)', 'US Forces', 'UK Forces'],
-        'data_sources': ['ACLED', 'Yemen Data Project', 'OCHA Yemen', 'OHCHR', 'WHO Yemen'],
-        'status': 'active',
-        'escalation_date': '2024-01-11',   # US/UK airstrikes on Houthi targets began
-    },
-    {
-        'country': 'Ethiopia',
-        'region': 'Africa',
-        'total_deaths': 620000,
-        'civilian_deaths': 460000,
-        'military_deaths': 160000,
-        'children_deaths': 90000,
-        'description': 'Ethiopia has suffered overlapping conflicts since 2020. The Tigray war (2020–2022) caused an estimated 300,000–600,000 deaths per the Ghent University study, with Eritrean forces playing a major role. The November 2022 Pretoria peace agreement halted major Tigray fighting, but the Amhara/Fano insurgency escalated sharply in 2024–2025. By May 2025, the Amhara conflict had caused over 15,000 additional casualties. The Oromo Liberation Army (OLA) remains active in the west.',
-        'countries_involved': ['Ethiopia', 'Eritrea'],
-        'parties_involved': ['Ethiopian National Defense Force (ENDF)', 'Tigray Defense Forces (TDF)', 'Eritrean Defense Forces', 'Amhara Regional Forces', 'Fano Militia', 'Oromo Liberation Army (OLA)'],
-        'data_sources': ['ACLED', 'Ghent University Study', 'TGHAT', 'UN Human Rights', 'Amnesty International'],
-        'status': 'active',
-        'escalation_date': '2024-02-01',   # Amhara/Fano offensive resumed
-    },
-    {
-        'country': 'DRC (Congo)',
-        'region': 'Africa',
-        'total_deaths': 155000,
-        'civilian_deaths': 123000,
-        'military_deaths': 32000,
-        'children_deaths': 38000,
-        'description': 'Eastern DRC faces its deadliest violence since the Second Congo War. M23 rebels, backed by Rwandan forces, captured Goma in January 2025, killing an estimated 900–2,000 people in the offensive alone. Q1 2025 was the most fatal quarter in eastern DRC since 2002. Between June and December 2025, MONUSCO documented 1,000+ additional civilian deaths in Ituri and North Kivu. The ADF, ISIS-linked, continues attacks on civilians. 7.3 million people are internally displaced.',
-        'countries_involved': ['DRC', 'Rwanda', 'Uganda', 'Burundi'],
-        'parties_involved': ['FARDC (DRC Army)', 'M23 Movement', 'Allied Democratic Forces (ADF)', 'FDLR', 'Mai-Mai Militias', 'Rwandan Defense Forces (RDF)', 'MONUSCO', 'SADC Mission (SAMIDRC)'],
-        'data_sources': ['ACLED', 'Kivu Security Tracker', 'OCHA DRC', 'UN Human Rights', 'Human Rights Watch'],
-        'status': 'active',
-        'escalation_date': '2025-01-27',   # M23 captured Goma
-    },
-    {
-        'country': 'Iran',
-        'region': 'Middle East',
-        'total_deaths': 12000,
-        'civilian_deaths': 5000,
-        'military_deaths': 7000,
-        'children_deaths': 420,
-        'description': 'Iran has faced two phases of direct military conflict with Israel and the US. Phase 1: the Twelve-Day War (13–24 June 2025) in which Israeli strikes killed ~1,190 people in Iran (436 civilians, 435 military). Phase 2: the 2026 Iran war began 28 February 2026 with surprise US-Israeli airstrikes across Iran, killing Supreme Leader Khamenei. By late March 2026, HRANA documented 3,114+ deaths and Iran International reported 4,700+ security force deaths. Protest crackdowns through 2025 added an estimated 3,117 further deaths per Iranian authorities.',
-        'countries_involved': ['Iran', 'Israel', 'United States'],
-        'parties_involved': ['IRGC', 'Iranian Armed Forces', 'Basij Militia', 'Israeli Air Force', 'Israeli Intelligence (Mossad)', 'US Forces (CENTCOM)', 'PJAK', 'Hezbollah'],
-        'data_sources': ['HRANA', 'Iran International', 'Iran Human Rights (IHR)', 'Amnesty International', 'UN Human Rights'],
-        'status': 'active',
-        'escalation_date': '2026-02-28',   # US-Israeli airstrikes began; preceded by June 2025 Twelve-Day War
-    },
-    {
-        'country': 'Haiti',
-        'region': 'Caribbean',
-        'total_deaths': 16000,
-        'civilian_deaths': 14500,
-        'military_deaths': 1500,
-        'children_deaths': 1800,
-        'description': 'Haiti has collapsed into gang-controlled civil conflict following the assassination of President Moïse in 2021 and subsequent political breakdown. The Viv Ansanm coalition of gangs controls over 85% of Port-au-Prince. OHCHR documented 5,600+ killed in 2024 and 5,915 killed in 2025. Gang violence spread to the Artibonite and Centre departments in 2025, with a 210% increase in killings. A UN Multinational Security Support Mission (MSS) led by Kenya deployed in 2024 but has struggled to contain violence.',
-        'countries_involved': ['Haiti'],
-        'parties_involved': ['Viv Ansanm Gang Coalition', 'G9 and Family', 'Haitian National Police (HNP)', 'UN Multinational Security Support Mission (MSS)', 'CIMO Tactical Unit', 'Bwa Kale Self-Defense Groups'],
-        'data_sources': ['OHCHR', 'UN Human Rights', 'BINUH', 'ACLED', 'Haiti Humanitarian Country Team'],
-        'status': 'active',
-        'escalation_date': '2024-02-29',   # Coordinated gang offensive; PM Ariel Henry resigned
-    },
-    {
-        'country': 'Lebanon',
-        'region': 'Middle East',
-        'total_deaths': 6500,
-        'civilian_deaths': 4800,
-        'military_deaths': 1700,
-        'children_deaths': 640,
-        'description': 'Israel invaded Lebanon on 1 October 2024, killing 4,047 people (majority civilians) by the November 27 ceasefire — the deadliest Israeli military campaign in Lebanon since 2006. Despite the agreement, Israel continued near-daily airstrikes through early 2026, killing a further ~500 (including 127 civilians per UNIFIL records). The ceasefire collapsed on 2 March 2026 as Hezbollah resumed rocket fire linked to the 2026 Iran war. The renewed offensive escalated sharply on 8 April 2026 ("Black Wednesday") when Israel launched its heaviest single-day bombardment, killing 357 people. By 11 April 2026, the 2026 phase alone had killed 2,020 and wounded 6,436 (Lebanese Health Ministry / OCHA). WHO EMRO confirmed 13% of casualties are children. Over 1 million people are displaced (20% of Lebanon\'s population). Israel has rejected a ceasefire; US-brokered talks remain stalled.',
-        'countries_involved': ['Lebanon', 'Israel', 'Iran', 'United States'],
-        'parties_involved': ['Hezbollah', 'Israeli Defense Forces (IDF)', 'Lebanese Armed Forces (LAF)', 'UNIFIL', 'Amal Movement', 'Palestinian Islamic Jihad', 'US Forces (CENTCOM)'],
-        'data_sources': ['Lebanese Health Ministry', 'OHCHR', 'UN OCHA', 'ACLED', 'Human Rights Watch', 'WHO', 'UNIFIL'],
-        'status': 'active',
-        'escalation_date': '2024-10-01',   # Israeli ground invasion of Lebanon
-    },
-]
-
-
-# ─── COUNTER DISPLAY METADATA ────────────────────────────────────────────────
-# Full metadata for all 14 conflicts shown on the CounterPage.
-# 'country' maps to the 'country' field in the MongoDB conflicts collection;
-# None means the conflict has no live API backing and uses only the static base.
-# snap_date is the anchor date for base_cumulative; the endpoint overrides it
-# with the real last-fetch timestamp when live data is available.
-COUNTER_CONFLICTS_METADATA = [
-    {
-        'id': 'ukraine',
-        'name': 'Ukraine\u2013Russia War',
-        'country': 'Ukraine',
-        'region': 'Europe',
-        'start_date': '2022-02-24',
-        'flag': '\U0001f1fa\U0001f1e6',
-        'color': '#3b82f6',
-        'base_cumulative': 258000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 220,
-        'child_deaths': 860,
-        'child_daily_rate': 0.57,
-        'child_source': 'UNICEF / OHCHR',
-        'child_source_url': 'https://www.unicefusa.org/press/significant-increase-number-children-killed-across-ukraine-year-deadly-attacks-continue',
-        'source': 'ACLED / UN OHCHR',
-        'source_url': 'https://acleddata.com',
-        'note': 'Includes military & civilian. Conservative estimate.',
-    },
-    {
-        'id': 'sudan',
-        'name': 'Sudan Civil War',
-        'country': 'Sudan',
-        'region': 'Africa',
-        'start_date': '2023-04-15',
-        'flag': '\U0001f1f8\U0001f1e9',
-        'color': '#ef4444',
-        'base_cumulative': 150000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 180,
-        'child_deaths': 5200,
-        'child_daily_rate': 8,
-        'child_source': 'UNICEF Sudan',
-        'child_source_url': 'https://www.unicefusa.org/press/least-40-children-reportedly-killed-three-days-across-sudan-unicef',
-        'source': 'ACLED / UN OCHA',
-        'source_url': 'https://www.unocha.org/sudan',
-        'note': 'Includes famine-related and conflict deaths.',
-    },
-    {
-        'id': 'gaza',
-        'name': 'Gaza \u2014 Palestine',
-        'country': 'Gaza/Palestine',
-        'region': 'Middle East',
-        'start_date': '2023-10-07',
-        'flag': '\U0001f1f5\U0001f1f8',
-        'color': '#f97316',
-        'base_cumulative': 52000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 35,
-        'child_deaths': 22000,
-        'child_daily_rate': 12,
-        'child_source': 'Save the Children / Gaza MoH',
-        'child_source_url': 'https://www.savethechildren.net/news/gaza-20000-children-killed-23-months-war-more-one-child-killed-every-hour',
-        'source': 'WHO / Gaza MoH / Lancet',
-        'source_url': 'https://www.ochaopt.org',
-        'note': 'Verified reported deaths. Excess mortality est. up to 186k.',
-    },
-    {
-        'id': 'myanmar',
-        'name': 'Myanmar Civil War',
-        'country': 'Myanmar',
-        'region': 'Asia',
-        'start_date': '2021-02-01',
-        'flag': '\U0001f1f2\U0001f1f2',
-        'color': '#a855f7',
-        'base_cumulative': 50000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 55,
-        'child_deaths': 820,
-        'child_daily_rate': 1.2,
-        'child_source': 'AAPP / UNICEF Myanmar',
-        'child_source_url': 'https://acleddata.com',
-        'source': 'ACLED / AAPP / UN',
-        'source_url': 'https://acleddata.com',
-        'note': 'Since February 2021 coup.',
-    },
-    {
-        'id': 'nigeria',
-        'name': 'Nigeria \u2014 Multi-Conflict',
-        'country': None,
-        'region': 'Africa',
-        'start_date': '2009-07-26',
-        'flag': '\U0001f1f3\U0001f1ec',
-        'color': '#22c55e',
-        'base_cumulative': 35000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 30,
-        'child_deaths': 600,
-        'child_daily_rate': 0.8,
-        'child_source': 'UNICEF Nigeria / ACLED',
-        'child_source_url': 'https://acleddata.com',
-        'source': 'ACLED',
-        'source_url': 'https://acleddata.com',
-        'note': 'Boko Haram/ISWAP + regional conflicts from 2020.',
-    },
-    {
-        'id': 'syria',
-        'name': 'Syria',
-        'country': 'Syria',
-        'region': 'Middle East',
-        'start_date': '2011-03-15',
-        'flag': '\U0001f1f8\U0001f1fe',
-        'color': '#06b6d4',
-        'base_cumulative': 500000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 15,
-        'child_deaths': 15000,
-        'child_daily_rate': 0.4,
-        'child_source': 'UNICEF Syria / SNHR',
-        'child_source_url': 'https://ucdp.uu.se',
-        'source': 'UCDP / SNHR',
-        'source_url': 'https://ucdp.uu.se',
-        'note': 'Cumulative since 2011. Renewed fighting in 2024\u201325.',
-    },
-    {
-        'id': 'somalia',
-        'name': 'Somalia \u2014 al-Shabaab',
-        'country': None,
-        'region': 'Africa',
-        'start_date': '2007-01-01',
-        'flag': '\U0001f1f8\U0001f1f4',
-        'color': '#84cc16',
-        'base_cumulative': 30000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 18,
-        'child_deaths': 600,
-        'child_daily_rate': 0.5,
-        'child_source': 'UNICEF Somalia',
-        'child_source_url': 'https://acleddata.com',
-        'source': 'ACLED / UN',
-        'source_url': 'https://acleddata.com',
-        'note': 'From 2020 onward.',
-    },
-    {
-        'id': 'haiti',
-        'name': 'Haiti \u2014 Gang Violence',
-        'country': 'Haiti',
-        'region': 'Americas',
-        'start_date': '2021-07-07',
-        'flag': '\U0001f1ed\U0001f1f9',
-        'color': '#f59e0b',
-        'base_cumulative': 8500,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 12,
-        'child_deaths': 350,
-        'child_daily_rate': 0.4,
-        'child_source': 'UNICEF Haiti / BINUH',
-        'child_source_url': 'https://acleddata.com',
-        'source': 'ACLED / BINUH',
-        'source_url': 'https://acleddata.com',
-        'note': 'From 2022 gang conflict escalation.',
-    },
-    {
-        'id': 'ethiopia',
-        'name': 'Ethiopia (Tigray & Amhara)',
-        'country': 'Ethiopia',
-        'region': 'Africa',
-        'start_date': '2020-11-04',
-        'flag': '\U0001f1ea\U0001f1f9',
-        'color': '#ec4899',
-        'base_cumulative': 300000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 25,
-        'child_deaths': 8000,
-        'child_daily_rate': 1.5,
-        'child_source': 'PMC/NIH Tigray Study / HRW',
-        'child_source_url': 'https://pmc.ncbi.nlm.nih.gov/articles/PMC12096794/',
-        'source': 'ACLED / UN',
-        'source_url': 'https://acleddata.com',
-        'note': 'Includes Tigray war + ongoing Amhara/Oromia violence.',
-    },
-    {
-        'id': 'mexico',
-        'name': 'Mexico \u2014 Cartel Wars',
-        'country': None,
-        'region': 'Americas',
-        'start_date': '2006-12-11',
-        'flag': '\U0001f1f2\U0001f1fd',
-        'color': '#64748b',
-        'base_cumulative': 45000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 20,
-        'child_deaths': 500,
-        'child_daily_rate': 0.3,
-        'child_source': 'INEGI / ACLED',
-        'child_source_url': 'https://acleddata.com',
-        'source': 'ACLED / INEGI',
-        'source_url': 'https://acleddata.com',
-        'note': 'Organized crime / cartel violence from 2020.',
-    },
-    {
-        'id': 'lebanon',
-        'name': 'Lebanon \u2014 Israel War',
-        'country': 'Lebanon',
-        'region': 'Middle East',
-        'start_date': '2024-10-01',
-        'flag': '\U0001f1f1\U0001f1e7',
-        'color': '#14b8a6',
-        'base_cumulative': 6000,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 50,
-        'child_deaths': 575,
-        'child_daily_rate': 6.5,
-        'child_source': 'Lebanese Health Ministry / WHO EMRO',
-        'child_source_url': 'https://www.emro.who.int/en/lebanon/index.html',
-        'source': 'Lebanese Health Ministry / UN OCHA / UNIFIL',
-        'source_url': 'https://www.unocha.org/lebanon',
-        'note': 'Oct 2024 Israeli invasion + resumed war from Mar 2, 2026.',
-    },
-    {
-        'id': 'iran-2026',
-        'name': 'Iran War (US\u2013Israel)',
-        'country': None,
-        'region': 'Middle East',
-        'start_date': '2026-02-28',
-        'flag': '\U0001f1ee\U0001f1f7',
-        'color': '#10b981',
-        'base_cumulative': 2600,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 45,
-        'child_deaths': 280,
-        'child_daily_rate': 3,
-        'child_source': 'Amnesty International / Iran MoH',
-        'child_source_url': 'https://www.amnesty.org/en/latest/news/2026/03/usa-iran-those-responsible-for-deadly-and-unlawful-us-strike-on-school-that-killed-over-100-children-must-be-held-accountable/',
-        'source': 'Al Jazeera / Iran MoH / Wikipedia',
-        'source_url': 'https://en.wikipedia.org/wiki/2026_Iran_war',
-        'note': 'US\u2013Israel strikes from Feb 28, 2026.',
-    },
-    {
-        'id': 'iran-2025',
-        'name': 'Twelve-Day War (Iran\u2013Israel)',
-        'country': None,
-        'region': 'Middle East',
-        'start_date': '2025-06-13',
-        'flag': '\U0001f1ee\U0001f1f7',
-        'color': '#f43f5e',
-        'base_cumulative': 1270,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 0,
-        'child_deaths': 240,
-        'child_daily_rate': 0,
-        'child_source': 'Iranian Government / Wikipedia',
-        'child_source_url': 'https://en.wikipedia.org/wiki/Twelve-Day_War',
-        'source': 'Wikipedia / HRANA / Israeli MoH',
-        'source_url': 'https://en.wikipedia.org/wiki/Twelve-Day_War',
-        'note': 'Ended June 24, 2025. Iran: ~1,190 killed; Israel: 28 killed.',
-    },
-    {
-        'id': 'iran-protests-2026',
-        'name': 'Iran \u2014 Protest Crackdown',
-        'country': None,
-        'region': 'Middle East',
-        'start_date': '2025-12-28',
-        'flag': '\U0001f1ee\U0001f1f7',
-        'color': '#c084fc',
-        'base_cumulative': 7007,
-        'snap_date': '2026-04-01T00:00:00Z',
-        'daily_rate': 0,
-        'child_deaths': 150,
-        'child_daily_rate': 0,
-        'child_source': 'HRANA',
-        'child_source_url': 'https://hranaenglish.com',
-        'source': 'HRANA / Iran Human Rights',
-        'source_url': 'https://hranaenglish.com',
-        'note': 'Jan 2026 crackdown on anti-government protests.',
-    },
-]
-
-
-def _build_records(
-    now: datetime,
-    primary_deaths: Dict[str, int],
-    ohchr_ukraine_civilian: Optional[int],
-    ocha_gaza_total: Optional[int],
-    iran_total: Optional[int] = None,
-    ucdp_rich: Optional[Dict[str, Dict]] = None,
-) -> list:
-    """
-    Merge live death figures into baseline conflict records.
-    primary_deaths: dict of country -> total deaths from the desired source(s).
-    """
-    conflicts = []
-    for base in BASELINE_CONFLICTS:
-        record = dict(base)
-        country = record['country']
-        record['id'] = str(uuid.uuid4())
-        record['last_updated'] = now.isoformat()
-        record['deaths_low'] = None
-        record['deaths_high'] = None
-
-        # Apply UCDP uncertainty bands and live actor names when available
-        ucdp_event_count = 0
-        if ucdp_rich and country in ucdp_rich:
-            ucdp = ucdp_rich[country]
-            record['deaths_low'] = ucdp.get('low') or None
-            record['deaths_high'] = ucdp.get('high') or None
-            ucdp_event_count = ucdp.get('event_count', 0) or 0
-            if ucdp.get('parties'):
-                record['parties_involved'] = ucdp['parties']
-
-        live_total: Optional[int] = primary_deaths.get(country)
-
-        if live_total is not None:
-            old_total = record['total_deaths']
-            if old_total > 0:
-                civ_ratio = record['civilian_deaths'] / old_total
-                mil_ratio = record['military_deaths'] / old_total
-                child_ratio = record['children_deaths'] / old_total
-                record['total_deaths'] = live_total
-                record['civilian_deaths'] = int(live_total * civ_ratio)
-                record['military_deaths'] = int(live_total * mil_ratio)
-                record['children_deaths'] = int(live_total * child_ratio)
-            else:
-                record['total_deaths'] = live_total
-
-        # Override Ukraine civilian deaths with OHCHR figure if available
-        if country == 'Ukraine' and isinstance(ohchr_ukraine_civilian, int):
-            record['civilian_deaths'] = ohchr_ukraine_civilian
-            if ohchr_ukraine_civilian > record['civilian_deaths']:
-                record['total_deaths'] = max(record['total_deaths'],
-                                             ohchr_ukraine_civilian + record['military_deaths'])
-
-        # Override Gaza total deaths with OCHA figure if available
-        if country == 'Gaza/Palestine' and isinstance(ocha_gaza_total, int):
-            old_total = record['total_deaths']
-            record['total_deaths'] = ocha_gaza_total
-            if old_total > 0:
-                civ_ratio = record['civilian_deaths'] / old_total
-                mil_ratio = record['military_deaths'] / old_total
-                child_ratio = record['children_deaths'] / old_total
-                record['civilian_deaths'] = int(ocha_gaza_total * civ_ratio)
-                record['military_deaths'] = int(ocha_gaza_total * mil_ratio)
-                record['children_deaths'] = int(ocha_gaza_total * child_ratio)
-
-        # Override Iran total deaths with Hengaw/IHR figure if available
-        if country == 'Iran' and isinstance(iran_total, int):
-            old_total = record['total_deaths']
-            record['total_deaths'] = iran_total
-            if old_total > 0:
-                civ_ratio = record['civilian_deaths'] / old_total
-                mil_ratio = record['military_deaths'] / old_total
-                child_ratio = record['children_deaths'] / old_total
-                record['civilian_deaths'] = int(iran_total * civ_ratio)
-                record['military_deaths'] = int(iran_total * mil_ratio)
-                record['children_deaths'] = int(iran_total * child_ratio)
-
-        # Compute intensity tier after all death figures are finalised
-        record['intensity_tier'] = compute_intensity_tier(ucdp_event_count, record['total_deaths'])
-
-        conflicts.append(record)
-    return conflicts
-
-
 async def scrape_conflict_data():
-    """
-    Build conflict records by querying live primary sources (ACLED, UCDP, OHCHR/OCHA).
-    Falls back gracefully to baseline figures when live sources are unavailable.
-
-    Two parallel datasets are produced:
-      - conflicts       (ACLED > UCDP priority) — used by the table and stat cards
-      - chart_conflicts (UCDP + OHCHR/OCHA only) — used by Casualty Breakdown and
-                         Deaths by Country charts
-    """
-    now = datetime.now(timezone.utc)
-    sources_used: List[str] = []
-
-    # ── 1. Try ACLED (highest-quality, requires stored credentials) ──────────
-    acled_deaths: Dict[str, int] = {}
-    acled_email, acled_key = get_acled_credentials()
-    if acled_email and acled_key:
-        try:
-            acled_deaths = await fetch_acled_data(acled_email, acled_key)
-            if acled_deaths:
-                sources_used.append("ACLED")
-        except Exception as e:
-            logger.error(f"ACLED data fetch failed: {e}")
-
-    # ── 2. UCDP free API as fallback / supplement ────────────────────────────
-    ucdp_rich: Dict[str, Dict] = {}       # full GED data: total/low/high/parties
-    ucdp_totals: Dict[str, int] = {}      # just the best-estimate totals for _build_records
-    try:
-        ucdp_rich = await fetch_ucdp_data()
-        if ucdp_rich:
-            ucdp_totals = {k: v["total"] for k, v in ucdp_rich.items()}
-            sources_used.append("UCDP")
-    except Exception as e:
-        logger.error(f"UCDP data fetch failed: {e}")
-
-    # ── 3. OHCHR/OCHA scraping for Ukraine civilian & Gaza total ─────────────
-    ohchr_ukraine_civilian: Optional[int] = None
-    ocha_gaza_total: Optional[int] = None
-    try:
-        ohchr_ukraine_civilian, ocha_gaza_total = await asyncio.gather(
-            scrape_ohchr_ukraine_civilian_deaths(),
-            scrape_ocha_gaza_deaths(),
-            return_exceptions=True,
-        )
-        if isinstance(ohchr_ukraine_civilian, int) or isinstance(ocha_gaza_total, int):
-            sources_used.append("OHCHR/OCHA")
-    except Exception as e:
-        logger.error(f"OHCHR/OCHA scrape failed: {e}")
-
-    # ── 4. Hengaw/IHR scraping for Iran total deaths ─────────────────────────
-    iran_total: Optional[int] = None
-    try:
-        iran_total = await scrape_hengaw_iran_deaths()
-        if not isinstance(iran_total, int):
-            iran_total = await scrape_ihr_iran_deaths()
-        if isinstance(iran_total, int):
-            sources_used.append("Hengaw/IHR")
-    except Exception as e:
-        logger.error(f"Hengaw/IHR Iran scrape failed: {e}")
-
-    if not sources_used:
-        sources_used.append("Baseline (live sources unavailable)")
-        logger.warning("All live sources failed — using baseline conflict data")
-
-    # ── 5. Build main conflicts (ACLED > UCDP priority) ──────────────────────
-    acled_or_ucdp: Dict[str, int] = {**ucdp_totals, **acled_deaths}  # ACLED wins on overlap
-    conflicts = _build_records(now, acled_or_ucdp, ohchr_ukraine_civilian, ocha_gaza_total, iran_total, ucdp_rich=ucdp_rich)
-
-    # ── 6. Build chart-only conflicts (UCDP + OHCHR/OCHA + Hengaw/IHR, no ACLED) ──
-    chart_conflicts = _build_records(now, ucdp_totals, ohchr_ukraine_civilian, ocha_gaza_total, iran_total, ucdp_rich=ucdp_rich)
-    # Chart sources are always UCDP + OHCHR/OCHA — those are the chart data architecture.
-    # The baseline figures are themselves derived from UCDP/OHCHR/OCHA at a fixed point in
-    # time, so even when live fetches fail the attribution stays correct.
-    ucdp_ohchr_active = [s for s in sources_used if s not in ("ACLED", "Baseline (live sources unavailable)")]
-    chart_sources = ucdp_ohchr_active if ucdp_ohchr_active else ["UCDP", "OHCHR/OCHA", "Hengaw/IHR"]
-
-    # ── 6. Persist ────────────────────────────────────────────────────────────
-    await db.conflicts.delete_many({})
-    await db.conflicts.insert_many(conflicts)
-
-    await db.chart_conflicts.delete_many({})
-    await db.chart_conflicts.insert_many(chart_conflicts)
-
-    logger.info(f"Stored {len(conflicts)} conflict records (sources: {', '.join(sources_used)})")
-    logger.info(f"Stored {len(chart_conflicts)} chart-only records (sources: {', '.join(chart_sources)})")
-
-    await update_last_fetch_metadata(sources_used, chart_sources)
-    return conflicts
+    started = datetime.now(timezone.utc)
+    totals, civilians, chart_totals = await collect()
+    return await publish(db, started, totals, civilians, chart_totals)
 
 
 # ─── Treemap / Human Cost data ────────────────────────────────────────────────
@@ -1198,11 +205,11 @@ async def fetch_treemap_data() -> Dict:
     conflict_agg: Dict[int, Dict] = {}
 
     page = 1
-    total_pages = 1
+    pages = Pages()
     timeout = aiohttp.ClientTimeout(total=180)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        while page <= total_pages:
+        while True:
             params: Dict = {"pagesize": 1000, "page": page}
             try:
                 async with session.get(url, params=params, headers=headers) as resp:
@@ -1212,16 +219,15 @@ async def fetch_treemap_data() -> Dict:
                             f"UCDP battledeaths API error page {page}: "
                             f"HTTP {resp.status} — {body[:200]}"
                         )
-                        break
+                        raise ValueError("Incomplete battledeaths download")
                     payload = await resp.json()
             except Exception as exc:
                 logger.error(f"Error fetching UCDP battledeaths page {page}: {exc}")
-                break
+                raise
 
-            total_pages = payload.get("totalpages", 1)
-            records = payload.get("Result", [])
+            records, more = pages.read(payload, page)
             logger.info(
-                f"Treemap fetch: page {page}/{total_pages}, "
+                f"Treemap fetch: page {page}, "
                 f"{len(records)} records"
             )
 
@@ -1265,6 +271,8 @@ async def fetch_treemap_data() -> Dict:
                 if year > conflict_agg[cid]["last_year"]:
                     conflict_agg[cid]["last_year"] = year
 
+            if not more:
+                break
             page += 1
 
     # Discard conflicts with no recorded deaths
@@ -1329,16 +337,20 @@ async def refresh_all_data():
     logger.info("Starting hourly data refresh…")
     try:
         await fetch_rss_feeds()
-        await scrape_conflict_data()
-        logger.info("Hourly data refresh completed successfully")
     except Exception as e:
-        logger.error(f"Error during data refresh: {e}")
+        logger.error(f"News refresh failed: {e}")
+    snapshot = None
+    try:
+        snapshot = await scrape_conflict_data()
+    except Exception:
+        logger.exception("Casualty refresh failed; retaining previous snapshot")
 
     # GDELT alerts are sourced from the RSS news_articles collection.
     try:
         await fetch_gdelt_alerts()
     except Exception as exc:
         logger.warning(f"GDELT alerts refresh failed (non-fatal): {exc}")
+    return snapshot
 
 
 # ─── API Routes ───────────────────────────────────────────────────────────────
@@ -1351,11 +363,7 @@ async def root():
 @api_router.get("/conflicts", response_model=List[ConflictData])
 async def get_conflicts():
     """Get all conflict data."""
-    conflicts = await db.conflicts.find({}, {"_id": 0}).to_list(1000)
-    for conflict in conflicts:
-        if isinstance(conflict.get('last_updated'), str):
-            conflict['last_updated'] = datetime.fromisoformat(conflict['last_updated'])
-    return conflicts
+    return (await read_snapshot(db))["records"]
 
 
 @api_router.get("/news", response_model=List[NewsArticle])
@@ -1372,8 +380,10 @@ async def get_news():
 async def manual_refresh():
     """Manually trigger data refresh."""
     try:
-        await refresh_all_data()
-        return {"status": "success", "message": "Data refreshed successfully"}
+        snapshot = await refresh_all_data()
+        if not snapshot or not snapshot["sources"]:
+            return {"status": "stale", "message": "No fresh casualty data"}
+        return {"status": "success", "sources": snapshot["sources"]}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1381,20 +391,18 @@ async def manual_refresh():
 @api_router.get("/last-update")
 async def get_last_update():
     """Return the timestamp and sources of the most recent live data fetch."""
-    meta = await db.system_metadata.find_one({"key": "last_fetch"}, {"_id": 0})
-    if not meta:
-        return {"fetched_at": None, "sources": [], "next_fetch_in_minutes": None}
+    meta = await read_snapshot(db)
 
     fetched_at_str = meta.get("fetched_at")
     next_fetch_in_minutes: Optional[int] = None
-    if fetched_at_str:
-        last_dt = datetime.fromisoformat(fetched_at_str)
-        next_fetch_dt = last_dt + timedelta(hours=1)
+    if meta["attempted_at"]:
+        next_fetch_dt = datetime.fromisoformat(meta["attempted_at"]) + timedelta(hours=1)
         delta = next_fetch_dt - datetime.now(timezone.utc)
         next_fetch_in_minutes = max(0, int(delta.total_seconds() / 60))
 
     return {
         "fetched_at": fetched_at_str,
+        "attempted_at": meta["attempted_at"],
         "sources": meta.get("sources", []),
         "chart_sources": meta.get("chart_sources", meta.get("sources", [])),
         "next_fetch_in_minutes": next_fetch_in_minutes,
@@ -1404,79 +412,18 @@ async def get_last_update():
 
 @api_router.get("/counter-conflicts")
 async def get_counter_conflicts():
-    """
-    Return all 14 counter conflicts with live death totals merged in.
-    For conflicts with a 'country' mapping, the base_cumulative is overridden
-    by the live MongoDB figure when it exceeds the static baseline projected to
-    the snap_date. Returns snap_date = last fetched_at for live conflicts.
-    """
-    # Fetch live data
-    live_list = await db.conflicts.find({}, {"_id": 0}).to_list(1000)
-    live_by_country = {c["country"]: c for c in live_list}
-    meta = await db.system_metadata.find_one({"key": "last_fetch"}, {"_id": 0})
-    fetched_at = meta.get("fetched_at") if meta else None
-
-    STATIC_SNAP = "2026-04-01T00:00:00Z"
-
-    result = []
-    for m in COUNTER_CONFLICTS_METADATA:
-        conf = dict(m)
-        country = conf.get("country")
-
-        if country and country in live_by_country and fetched_at:
-            live = live_by_country[country]
-            api_total = live.get("total_deaths") or 0
-            api_children = live.get("children_deaths") or 0
-
-            # Project the static base forward to fetched_at to compare fairly
-            static_snap = datetime.fromisoformat(STATIC_SNAP.replace("Z", "+00:00"))
-            fetch_dt = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
-            days_since = max(0, (fetch_dt - static_snap).total_seconds() / 86400)
-            projected = conf["base_cumulative"] + int(days_since * conf["daily_rate"])
-
-            if api_total > projected:
-                conf["base_cumulative"] = api_total
-                conf["snap_date"] = fetched_at
-
-            conf["child_deaths"] = max(api_children, conf["child_deaths"])
-
-        result.append(conf)
-
-    return {"fetched_at": fetched_at, "conflicts": result}
+    return counter_payload(await read_snapshot(db))
 
 
 @api_router.get("/stats")
 async def get_stats():
     """Get aggregated casualty statistics."""
-    conflicts = await db.conflicts.find({}, {"_id": 0}).to_list(1000)
-    meta = await db.system_metadata.find_one({"key": "last_fetch"}, {"_id": 0})
-
-    total_deaths = sum(c.get('total_deaths', 0) for c in conflicts)
-    total_civilian = sum(c.get('civilian_deaths', 0) for c in conflicts)
-    total_military = sum(c.get('military_deaths', 0) for c in conflicts)
-    total_children = sum(c.get('children_deaths', 0) for c in conflicts)
-    active_conflicts = len([c for c in conflicts if c.get('status') == 'active'])
-
-    return {
-        "total_deaths": total_deaths,
-        "civilian_deaths": total_civilian,
-        "military_deaths": total_military,
-        "children_deaths": total_children,
-        "active_conflicts": active_conflicts,
-        "total_conflicts": len(conflicts),
-        "last_fetch_at": meta.get("fetched_at") if meta else None,
-        "sources": meta.get("sources", []) if meta else [],
-    }
+    return statistics(await read_snapshot(db))
 
 
 @api_router.get("/chart-conflicts", response_model=List[ConflictData])
 async def get_chart_conflicts():
-    """Get conflict data built from UCDP + OHCHR/OCHA only (used by charts)."""
-    conflicts = await db.chart_conflicts.find({}, {"_id": 0}).to_list(1000)
-    for conflict in conflicts:
-        if isinstance(conflict.get('last_updated'), str):
-            conflict['last_updated'] = datetime.fromisoformat(conflict['last_updated'])
-    return conflicts
+    return chart_view(await read_snapshot(db))["records"]
 
 
 
@@ -1520,26 +467,7 @@ async def get_treemap():
 
 @api_router.get("/chart-stats")
 async def get_chart_stats():
-    """Aggregated casualty stats from UCDP + OHCHR/OCHA data only (used by charts)."""
-    conflicts = await db.chart_conflicts.find({}, {"_id": 0}).to_list(1000)
-    meta = await db.system_metadata.find_one({"key": "last_fetch"}, {"_id": 0})
-
-    total_deaths = sum(c.get('total_deaths', 0) for c in conflicts)
-    total_civilian = sum(c.get('civilian_deaths', 0) for c in conflicts)
-    total_military = sum(c.get('military_deaths', 0) for c in conflicts)
-    total_children = sum(c.get('children_deaths', 0) for c in conflicts)
-    active_conflicts = len([c for c in conflicts if c.get('status') == 'active'])
-
-    return {
-        "total_deaths": total_deaths,
-        "civilian_deaths": total_civilian,
-        "military_deaths": total_military,
-        "children_deaths": total_children,
-        "active_conflicts": active_conflicts,
-        "total_conflicts": len(conflicts),
-        "last_fetch_at": meta.get("fetched_at") if meta else None,
-        "sources": meta.get("chart_sources", meta.get("sources", [])) if meta else [],
-    }
+    return statistics(chart_view(await read_snapshot(db)))
 
 
 # ─── Humanitarian Clock ────────────────────────────────────────────────────────
@@ -1613,6 +541,7 @@ async def _fetch_clock_events(
     """Fetch all GED Candidate events for a country over a date range."""
     url = f"{UCDP_API_BASE}/gedevents/{version or _UCDP_CANDIDATE_VERSION_OVERRIDE or _candidate_versions_to_try()[0]}"
     all_events: List[Dict] = []
+    pages = Pages()
     pg = 1
     while True:
         try:
@@ -1632,16 +561,16 @@ async def _fetch_clock_events(
                     logger.warning(
                         f"Clock events HTTP {resp.status} country={country_code} page={pg}"
                     )
-                    break
+                    return []
                 data = await resp.json()
-                results = data.get("Result", [])
+                results, more = pages.read(data, pg)
                 all_events.extend(results)
-                if len(results) < 1000:
+                if not more:
                     break
                 pg += 1
         except Exception as exc:
             logger.warning(f"Clock events error country={country_code}: {exc}")
-            break
+            return []
     return all_events
 
 
@@ -1975,6 +904,7 @@ async def _fetch_ucdp_all_pages(
 ) -> List[Dict]:
     """Paginate through a UCDP API endpoint and return every record."""
     all_results: List[Dict] = []
+    pages = Pages()
     pg = 1
     while True:
         params = {"pagesize": 1000, "page": pg, **(extra_params or {})}
@@ -1987,17 +917,17 @@ async def _fetch_ucdp_all_pages(
             ) as resp:
                 if resp.status != 200:
                     logger.warning(f"UCDP {endpoint} HTTP {resp.status} page {pg}")
-                    break
+                    return []
                 data = await resp.json()
-                results = data.get("Result", [])
+                results, more = pages.read(data, pg)
                 all_results.extend(results)
                 logger.debug(f"UCDP {endpoint} page {pg}: {len(results)} records")
-                if len(results) < 1000:
+                if not more:
                     break
                 pg += 1
         except Exception as exc:
             logger.warning(f"UCDP {endpoint} page {pg} error: {exc}")
-            break
+            return []
     return all_results
 
 
@@ -2449,9 +1379,7 @@ async def get_lifelines(conflict: str = "Ukraine", cohort_birth: int = 2000):
     # ── Derive annual excess mortality from MongoDB conflict data ──────────────
     annual_deaths = 0
     try:
-        conflicts_db = await db.conflicts.find(
-            {}, {"_id": 0, "country": 1, "total_deaths": 1}
-        ).to_list(100)
+        conflicts_db = (await read_snapshot(db))["records"]
         for rec in conflicts_db:
             rec_country = rec.get("country", "")
             if conflict.lower() in rec_country.lower() or rec_country.lower() in conflict.lower():
@@ -3362,10 +2290,7 @@ async def get_forgotten_crises():
 
     # Pull casualty totals from MongoDB
     try:
-        db_conflicts = await db.conflicts.find(
-            {"status": "active"},
-            {"country": 1, "total_deaths": 1},
-        ).to_list(length=50)
+        db_conflicts = [r for r in (await read_snapshot(db))["records"] if r["status"] == "active"]
     except Exception as exc:
         logger.warning(f"MongoDB fetch for forgotten-crises failed: {exc}")
         db_conflicts = []
