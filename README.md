@@ -8,7 +8,7 @@ A dashboard for comparing conflict death projections with separately retrieved c
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Features](#features) • [Tech Stack](#tech-stack) • [Installation](#installation) • [Data Sources](#data-sources) • [API](#api-documentation)
+[Data classifications](#data-classifications) • [Features](#features) • [Tech Stack](#tech-stack) • [Installation](#installation) • [Data Sources](#data-sources) • [API](#api-documentation)
 
 </div>
 
@@ -21,6 +21,27 @@ WatchTower projects deaths across 14 tracked conflicts using fixed daily rates. 
 Each total is the sum of individual baselines plus elapsed days times the configured rate, rounded down per conflict. Child projections use their own baselines and rates. Year-to-date projections start on January 1 UTC or the conflict start date, whichever is later. A zero daily rate contributes nothing to the year-to-date model, even if deaths occurred earlier this year.
 
 Country references can cover different events, periods and definitions. They never reset the model. The original baselines, links and rates in [baselines.py](backend/baselines.py) have not been independently verified. Review them before publication.
+
+## Data classifications
+
+Read each figure by asking two questions: **How was it produced?** and **When did WatchTower last retrieve it?** The counter shows a projection. The reference figures on each card show what external sources reported or what WatchTower calculated from their records.
+
+| Label | What it means | Example |
+|---|---|---|
+| **Reported** | WatchTower extracts a figure published by a source. The label does not imply independent verification. | A civilian death count from OHCHR or a Gaza total from OCHA. |
+| **Derived** | WatchTower adds up individual event records from one provider. The total depends on that provider’s coverage and definitions. | The sum of UCDP event estimates or ACLED fatalities for a country. |
+| **Projected** | WatchTower applies a fixed daily rate to a dated starting value. The number can rise without a new report. | The main counter and the separate child death projection. |
+| **Baseline** | A stored starting value for the model. The main country API also uses a separate static fallback when it has never retrieved a total. | A conflict card’s dated starting count, or a fallback country record with no retrieval time. |
+
+**Stale** describes freshness, not how a figure was produced. If a refresh fails for a figure or its last retrieval was more than two hours ago, WatchTower keeps the previous value and marks it stale. Static country fallbacks are always stale. Check each reference separately: a successful update for one country does not make another country’s figures current.
+
+**Example with fictional numbers:** A baseline of 1,000 deaths and a rate of 5 per day produce a projection of 1,050 after 10 days. If a provider’s event records add up to 980, the card shows 980 as the derived reference alongside the 1,050 projection. If the next retrieval fails, 980 stays visible as stale while the projection continues. The difference of 70 is not evidence of unreported deaths.
+
+### Reading the API
+
+In [country records](backend/snapshots.py), `provenance.total.kind` is `reported`, `derived` or `baseline`. The separate `stale` flag records freshness. The [frontend calculates projections](frontend/src/lib/projections.js), so `projected` is not an API reference kind.
+
+`retrieved_at` tells you when WatchTower obtained a figure, not when the deaths occurred. An unknown observation date appears as `observed_at: null`. A missing reference or breakdown is also `null`, never an implied zero.
 
 ## Features
 
